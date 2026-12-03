@@ -4,6 +4,15 @@ use crate::tensor;
 
 use plotters::prelude::*;
 
+/// Ensures the parent directory for `path` exists before writing a plot file.
+fn ensure_parent_dir(path: &str) {
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+    }
+}
+
 /// Plots a simple line plot of the given data.
 ///
 /// # Arguments
@@ -14,6 +23,7 @@ use plotters::prelude::*;
 /// * `title` - The title of the plot.
 /// * `path` - The path to save the plot.
 pub fn loss(train: &Vec<f32>, validation: &Vec<f32>, accuracy: &Vec<f32>, title: &str, path: &str) {
+    ensure_parent_dir(path);
     let root = BitMapBackend::new(path, (800, 800)).into_drawing_area();
     root.fill(&WHITE).unwrap();
 
@@ -123,6 +133,7 @@ pub fn heatmap(data: &tensor::Tensor, title: &str, path: &str) {
         _ => return (),
     };
 
+    ensure_parent_dir(path);
     let root = BitMapBackend::new(path, (800, 800)).into_drawing_area();
     root.fill(&WHITE).unwrap();
 
