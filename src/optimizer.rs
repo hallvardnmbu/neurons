@@ -765,7 +765,8 @@ impl RMSprop {
                     gradient[i] = self.alpha * gradient[i] + (1.0 - self.alpha) * gradients[i];
                     v -= gradient[i].powf(2.0);
                 }
-                if let Some(momentum) = self.momentum {
+
+                if let Some(momentum) = self.momentum.filter(|&m| m > 0.0) {
                     buffer[i] = momentum * buffer[i] + gradients[i] / (v.sqrt() + self.epsilon);
                     weights[i] -= self.learning_rate * buffer[i];
                 } else {
