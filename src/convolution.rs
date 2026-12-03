@@ -275,8 +275,8 @@ impl Convolution {
                         let mut sum = 0.0;
                         for m in 0..bh {
                             for n in 0..bw {
-                                let _h = k * self.stride.0 + m * self.dilation.0;
-                                let _w = l * self.stride.1 + n * self.dilation.1;
+                                let _h = m * self.stride.0 + k * self.dilation.0;
+                                let _w = n * self.stride.1 + l * self.dilation.1;
                                 if _h < ah && _w < aw {
                                     sum += a[j][_h][_w] * b[i][m][n];
                                 }
@@ -404,38 +404,42 @@ impl Convolution {
         let input = input.get_triple(&self.inputs);
         let (ih, iw) = (input[0].len(), input[0][0].len());
 
-        // Pad the input vector to provide the kernel gradient when convolving the delta.
-        // Based on the formula for the convolutional output, we can derive the formula for the padding.
-        // `o = (i - k) / s + 1 => i = o + k * s - s`
-        let ph = delta[0].len() + kh * self.stride.0 - self.stride.0;
-        let pw = delta[0][0].len() + kw * self.stride.1 - self.stride.1;
+        // Pad the input vector identically to `forward` before computing the kernel gradient.
+        let ph = ih + 2 * self.padding.0;
+        let pw = iw + 2 * self.padding.1;
         let input = tensor::pad3d(&input, (ph, pw));
 
         // dL/dF = Conv(X, dL/dY)
         let kgradient = self.convolve_gradients(&input, &delta, &(kh, kw));
 
-        // Flipping the kernels.
-        let mut kernels: Vec<Vec<Vec<Vec<f32>>>> = self
-            .kernels
-            .iter()
-            .map(|k| match &k.data {
-                tensor::Data::Triple(ref kernel) => self.rotate(kernel.clone()),
+        // dL/dX
+        let (ic, kf, oh, ow) = (input.len(), delta.len(), delta[0].len(), delta[0][0].len());
+        let mut igradient = vec![vec![vec![0.0; iw]; ih]; ic];
+        for filter in 0..kf {
+            let kernel = match &self.kernels[filter].data {
+                tensor::Data::Triple(ref kernel) => kernel,
                 _ => panic!("Expected `Tensor` kernel data."),
-            })
-            .collect();
-
-        // Rearrange from FxCxHxW to CxFxHxW
-        kernels = self.rearrange(&kernels);
-
-        // Pad the delta vector to provide a full convolution.
-        // Based on the formula for the convolutional output, we can derive the formula for the padding.
-        // `o = (i - k + 2 * p) / s + 1 => i = o * s + k - s - 2 * p`
-        let ph = ih * self.stride.0 + kh - self.stride.0;
-        let pw = iw * self.stride.1 + kw - self.stride.1;
-        let delta = tensor::pad3d(&delta, (ph, pw));
-
-        // dL/dX = FullConv(dL/dY, flip(F))
-        let igradient = self.convolve(&delta, &kernels.iter().map(|k| k.as_ref()).collect());
+            };
+            for height in 0..oh {
+                for width in 0..ow {
+                    let d = delta[filter][height][width];
+                    for h in 0..kh {
+                        let _h = height * self.stride.0 + h * self.dilation.0;
+                        if _h >= self.padding.0 && _h < self.padding.0 + ih {
+                            for w in 0..kw {
+                                let _w = width * self.stride.1 + w * self.dilation.1;
+                                if _w >= self.padding.1 && _w < self.padding.1 + iw {
+                                    for c in 0..ic {
+                                        igradient[c][_h - self.padding.0][_w - self.padding.1] +=
+                                            d * kernel[c][h][w];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         (
             tensor::Tensor::triple(igradient),
@@ -445,6 +449,7 @@ impl Convolution {
     }
 
     /// Flips the kernel by 180 degrees.
+    #[cfg(test)]
     fn rotate(&self, mut kernel: Vec<Vec<Vec<f32>>>) -> Vec<Vec<Vec<f32>>> {
         kernel.iter_mut().for_each(|channel| {
             channel.iter_mut().for_each(|row| {
@@ -453,27 +458,6 @@ impl Convolution {
             channel.reverse();
         });
         kernel
-    }
-
-    /// Rearrange from FxCxHxW to CxFxHxW
-    fn rearrange(&self, kernels: &Vec<Vec<Vec<Vec<f32>>>>) -> Vec<Vec<Vec<Vec<f32>>>> {
-        let (kf, kc, kh, kw) = (
-            kernels.len(),
-            kernels[0].len(),
-            kernels[0][0].len(),
-            kernels[0][0][0].len(),
-        );
-        let mut rearranged = vec![vec![vec![vec![0.0; kw]; kh]; kf]; kc];
-        for c in 0..kc {
-            for f in 0..kf {
-                for h in 0..kh {
-                    for w in 0..kw {
-                        rearranged[c][f][h][w] = kernels[f][c][h][w];
-                    }
-                }
-            }
-        }
-        rearranged
     }
 }
 
