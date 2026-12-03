@@ -971,6 +971,11 @@ impl Tensor {
             Data::Nested(data) => {
                 data.iter_mut().for_each(|t| t.mul_scalar_inplace(scalar));
             }
+            Data::NestedOptional(data) => {
+                data.iter_mut()
+                    .flatten()
+                    .for_each(|t| t.mul_scalar_inplace(scalar));
+            }
             _ => panic!("Invalid mul_scalar."),
         }
     }
@@ -1816,5 +1821,28 @@ mod tests {
                 vec![vec![65.0, 84.0], vec![105.0, 128.0]]
             ]
         );
+    }
+
+    #[test]
+    fn test_div_scalar_inplace_nested_optional() {
+        let t1 = Tensor::single(vec![2.0, 4.0]);
+        let t2 = Tensor::single(vec![6.0, 8.0]);
+        let mut tensor = Tensor::nestedoptional(vec![Some(t1), None, Some(t2)]);
+        tensor.div_scalar_inplace(2.0);
+        match &tensor.data {
+            Data::NestedOptional(items) => {
+                assert_eq!(items.len(), 3);
+                assert_eq!(
+                    items[0].as_ref().unwrap().data,
+                    Data::Single(vec![1.0, 2.0])
+                );
+                assert!(items[1].is_none());
+                assert_eq!(
+                    items[2].as_ref().unwrap().data,
+                    Data::Single(vec![3.0, 4.0])
+                );
+            }
+            _ => panic!("Expected NestedOptional"),
+        }
     }
 }

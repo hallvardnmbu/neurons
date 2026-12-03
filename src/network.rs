@@ -920,7 +920,16 @@ impl Network {
                         }
                     }
                 }
-                loss_epoch += losses.iter().sum::<f32>() / losses.len() as f32;
+                let batch_size = losses.len() as f32;
+
+                loss_epoch += losses.iter().sum::<f32>() / batch_size;
+
+                for wg in weight_gradients.iter_mut() {
+                    wg.div_scalar_inplace(batch_size);
+                }
+                for bg in bias_gradients.iter_mut().flatten() {
+                    bg.div_scalar_inplace(batch_size);
+                }
 
                 // Perform the update step wrt. the summed gradients for the batch.
                 self.update(epoch, weight_gradients, bias_gradients);
