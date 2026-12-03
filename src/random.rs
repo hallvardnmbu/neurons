@@ -1,5 +1,10 @@
 // Copyright (C) 2024 Hallvard Høyland Lavik
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 /// A linear congruential generator. [Source.](https://en.wikipedia.org/wiki/Linear_congruential_generator)
 ///
 /// # Formula
@@ -45,6 +50,20 @@ impl Generator {
         }
     }
 
+    /// Creates a new linear congruential generator seeded dynamically from the
+    /// current system time and a monotonic atomic counter, guaranteed non-zero
+    /// modulo `2^31 - 1`.
+    pub fn seeded() -> Self {
+        const MODULUS: u64 = (1u64 << 31) - 1;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos() as u64;
+        let count = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seed = ((nanos.wrapping_add(count.wrapping_mul(0x9E3779B9))) % (MODULUS - 1)) + 1;
+        Self::create(seed)
+    }
+
     /// Generates the next random number.
     ///
     /// # Formula
@@ -82,5 +101,25 @@ impl Generator {
             let j = self.generate(0.0, values.len() as f32) as usize;
             values.swap(i, j);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seeded_generator_distinct_and_nonzero() {
+        let mut g1 = Generator::seeded();
+        let mut g2 = Generator::seeded();
+        assert!(g1.current > 0 && g1.current < g1.modulus);
+        assert!(g2.current > 0 && g2.current < g2.modulus);
+        assert_ne!(g1.current, g2.current);
+
+        let v1 = g1.generate(0.0, 1.0);
+        let v2 = g2.generate(0.0, 1.0);
+        assert!(v1 > 0.0);
+        assert!(v2 > 0.0);
+        assert_ne!(v1, v2);
     }
 }
