@@ -119,7 +119,7 @@ impl Maxpool {
         // Extracting the data from the input `tensor::Tensor`.
         let (x, ih, iw) = match &x.data {
             tensor::Data::Single(vector) => {
-                let (h, w) = match &self.outputs {
+                let (h, w) = match &self.inputs {
                     tensor::Shape::Triple(_, h, w) => (*h, *w),
                     _ => panic!("Maxpool layers should have `tensor::Shape::Triple` input."),
                 };
@@ -205,6 +205,7 @@ impl Maxpool {
             _ => panic!("Expected `tensor::Data::Quintuple` max indices."),
         };
 
+        let scale = 1.0 / self.loops;
         let ogradient = gradient.get_triple(&self.outputs);
         let mut igradient = vec![vec![vec![0.0; iw]; ih]; ic];
         let (oh, ow) = (ogradient[0].len(), ogradient[0][0].len());
@@ -212,8 +213,7 @@ impl Maxpool {
             for h in 0..oh {
                 for w in 0..ow {
                     for (mh, mw) in max[c][h][w].iter() {
-                        igradient[c][*mh][*mw] += ogradient[c][h][w];
-                        igradient[c][*mh][*mw] *= 1.0 / self.loops;
+                        igradient[c][*mh][*mw] += ogradient[c][h][w] * scale;
                     }
                 }
             }
