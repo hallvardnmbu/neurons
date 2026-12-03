@@ -945,34 +945,38 @@ impl Tensor {
         }
     }
 
-    pub fn div_scalar_inplace(&mut self, scalar: f32) {
+    pub fn mul_scalar_inplace(&mut self, scalar: f32) {
         match &mut self.data {
             Data::Single(data) => {
-                data.iter_mut().for_each(|a| *a /= scalar);
+                data.iter_mut().for_each(|a| *a *= scalar);
             }
             Data::Double(data) => {
                 data.iter_mut()
-                    .for_each(|r| r.iter_mut().for_each(|a| *a /= scalar));
+                    .for_each(|r| r.iter_mut().for_each(|a| *a *= scalar));
             }
             Data::Triple(data) => {
                 data.iter_mut().for_each(|c| {
                     c.iter_mut()
-                        .for_each(|r| r.iter_mut().for_each(|a| *a /= scalar));
+                        .for_each(|r| r.iter_mut().for_each(|a| *a *= scalar));
                 });
             }
             Data::Quadruple(data) => {
                 data.iter_mut().for_each(|f| {
                     f.iter_mut().for_each(|c| {
                         c.iter_mut()
-                            .for_each(|r| r.iter_mut().for_each(|a| *a /= scalar));
+                            .for_each(|r| r.iter_mut().for_each(|a| *a *= scalar));
                     });
                 });
             }
             Data::Nested(data) => {
-                data.iter_mut().for_each(|t| t.div_scalar_inplace(scalar));
+                data.iter_mut().for_each(|t| t.mul_scalar_inplace(scalar));
             }
-            _ => panic!("Invalid div_scalar."),
+            _ => panic!("Invalid mul_scalar."),
         }
+    }
+
+    pub fn div_scalar_inplace(&mut self, scalar: f32) {
+        self.mul_scalar_inplace(1.0 / scalar);
     }
 
     /// Inplace element-wise mean of two `Tensor`s.
