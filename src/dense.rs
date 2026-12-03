@@ -158,8 +158,12 @@ impl Dense {
             tensor::Shape::Triple(_, _, _) => &gradient.flatten(),
             _ => panic!("Invalid gradient shape."),
         };
-        let mut delta = self.activation.backward(output);
-        delta.hadamard(gradient, (self.scale)(self.loops));
+        let scale = (self.scale)(self.loops);
+        let mut delta = self.activation.backward(output, gradient);
+        match self.activation {
+            activation::Function::Softmax(_) => delta.mul_scalar_inplace(scale),
+            _ => delta.hadamard(gradient, scale),
+        }
 
         let weight_gradient = delta.product(input);
 
