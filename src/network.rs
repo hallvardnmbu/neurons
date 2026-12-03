@@ -863,9 +863,12 @@ impl Network {
             .zip(targets.par_chunks(batch))
             .collect();
 
+        let mut step: i32 = 0;
         for epoch in 1..epochs + 1 {
             let mut loss_epoch = 0.0;
             for batch in batches.iter() {
+                step += 1;
+
                 // Parallel iteration over the batch.
                 // I.e., parallell forward and backward pass for each sample in the batch.
                 let results: Vec<_> = batch
@@ -932,7 +935,7 @@ impl Network {
                 }
 
                 // Perform the update step wrt. the summed gradients for the batch.
-                self.update(epoch, weight_gradients, bias_gradients);
+                self.update(step, weight_gradients, bias_gradients);
             }
             train_loss.push(loss_epoch / batches.len() as f32);
 
@@ -1432,19 +1435,21 @@ impl Network {
         targets: &[&tensor::Tensor],
         tol: f32,
     ) -> (f32, f32) {
-        let mut training: bool = false;
+        let mut training = false;
         for layer in &mut self.layers {
             match layer {
                 Layer::Dense(layer) => {
-                    if layer.training && !training {
-                        training = true;
-                    } else {
-                        break;
-                    }
-                    layer.training = false
+                    training |= layer.training;
+                    layer.training = false;
                 }
-                Layer::Convolution(layer) => layer.training = false,
-                Layer::Deconvolution(layer) => layer.training = false,
+                Layer::Convolution(layer) => {
+                    training |= layer.training;
+                    layer.training = false;
+                }
+                Layer::Deconvolution(layer) => {
+                    training |= layer.training;
+                    layer.training = false;
+                }
                 Layer::Feedback(feedback) => feedback.training(false),
                 _ => (),
             }
