@@ -262,6 +262,7 @@ impl MAE {
             / target.get_flat().len() as f32;
         let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
             (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
+                let length = target.get_flat().len() as f32;
                 let gradients: Vec<Vec<Vec<f32>>> = trg
                     .iter()
                     .zip(prd.iter())
@@ -275,9 +276,9 @@ impl MAE {
                                         if actual == predicted {
                                             0.0
                                         } else if actual > predicted {
-                                            -1.0
+                                            -1.0 / length
                                         } else {
-                                            1.0
+                                            1.0 / length
                                         }
                                     })
                                     .collect::<Vec<f32>>()
@@ -447,9 +448,7 @@ impl RMSE {
                                         if actual == predicted {
                                             0.0
                                         } else {
-                                            -(actual - predicted)
-                                                / ((actual - predicted).powi(2).sqrt() * length)
-                                                    as f32
+                                            (predicted - actual) / (length * loss)
                                         }
                                     })
                                     .collect::<Vec<f32>>()
@@ -537,7 +536,7 @@ impl CrossEntropy {
                             .map(|(t, p)| {
                                 t.iter()
                                     .zip(p.iter())
-                                    .map(|(actual, predicted)| predicted - actual)
+                                    .map(|(actual, predicted)| -actual / predicted.clamp(eps, 1.0 - eps))
                                     .collect::<Vec<f32>>()
                             })
                             .collect::<Vec<Vec<f32>>>()
@@ -684,7 +683,13 @@ impl KLDivergence {
             .get_flat()
             .iter()
             .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| actual * (actual / predicted.clamp(eps, 1.0 - eps)).ln())
+            .map(|(actual, predicted)| {
+                if *actual <= 0.0 {
+                    0.0
+                } else {
+                    actual * (actual / predicted.clamp(eps, 1.0 - eps)).ln()
+                }
+            })
             .sum::<f32>();
 
         let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
