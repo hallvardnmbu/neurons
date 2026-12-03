@@ -75,16 +75,17 @@ impl Function {
     /// # Arguments
     ///
     /// * `input` - A `tensor::Tensor` of input values.
+    /// * `upstream` - A `tensor::Tensor` of upstream gradient values. Used by Softmax.
     ///
     /// # Returns
     ///
     /// * A `tensor::Tensor` of the output values.
-    pub fn backward(&self, input: &tensor::Tensor) -> tensor::Tensor {
+    pub fn backward(&self, input: &tensor::Tensor, upstream: &tensor::Tensor) -> tensor::Tensor {
         match self {
             Function::ReLU(act) => act.backward(input),
             Function::LeakyReLU(act) => act.backward(input),
             Function::Sigmoid(act) => act.backward(input),
-            Function::Softmax(act) => act.backward(input),
+            Function::Softmax(act) => act.backward(input, upstream),
             Function::Tanh(act) => act.backward(input),
             Function::Linear(act) => act.backward(input),
         }
@@ -457,25 +458,21 @@ impl Softmax {
         tensor::Tensor::single(y).reshape(input.shape.clone())
     }
 
-    pub fn backward(&self, logits: &tensor::Tensor) -> tensor::Tensor {
+    pub fn backward(&self, logits: &tensor::Tensor, upstream: &tensor::Tensor) -> tensor::Tensor {
         let probability = self.forward(logits).get_flat();
+        let gradients = upstream.get_flat();
+
         let scalar: f32 = probability
             .iter()
-            .zip(probability.iter())
-            .map(|(a, b)| a * b)
+            .zip(gradients.iter())
+            .map(|(pi, gi)| pi * gi)
             .sum();
 
-        let mut derivative = vec![0.0f32; probability.len()];
-
-        for i in 0..probability.len() {
-            for j in 0..probability.len() {
-                if i == j {
-                    derivative[i] += probability[i] * (1.0 - probability[i]) - scalar;
-                } else {
-                    derivative[i] -= probability[i] * probability[j] - scalar;
-                }
-            }
-        }
+        let derivative: Vec<f32> = probability
+            .iter()
+            .zip(gradients.iter())
+            .map(|(pi, gi)| pi * (gi - scalar))
+            .collect();
 
         tensor::Tensor::single(derivative).reshape(logits.shape.clone())
     }
@@ -647,7 +644,8 @@ mod tests {
         assert_eq!(output.get_flat(), expected);
 
         // Test backward
-        let grad_output = relu.backward(&input);
+        let upstream = Tensor::single(vec![1.0; 5]);
+        let grad_output = relu.backward(&input, &upstream);
         let expected = vec![0.0, 0.0, 0.0, 1.0, 1.0];
         assert_eq!(grad_output.get_flat(), expected);
     }
@@ -665,7 +663,8 @@ mod tests {
         }
 
         // Test backward
-        let grad_output = leaky_relu.backward(&input);
+        let upstream = Tensor::single(vec![1.0; 5]);
+        let grad_output = leaky_relu.backward(&input, &upstream);
         let expected = vec![0.01, 0.01, 0.01, 1.0, 1.0];
         for (a, b) in grad_output.get_flat().iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6);
@@ -691,7 +690,8 @@ mod tests {
         }
 
         // Test backward
-        let grad_output = sigmoid.backward(&input);
+        let upstream = Tensor::single(vec![1.0; 5]);
+        let grad_output = sigmoid.backward(&input, &upstream);
         let expected = vec![
             0.1049935854035065,
             0.19661193324148185,
@@ -722,10 +722,16 @@ mod tests {
             assert!((a - b).abs() < 1e-6);
         }
 
-        // Test backward
-        let grad_output = softmax.backward(&input);
-        let expected = vec![1.4051605, 1.4051604, 1.4051604, 1.4051604, 1.4051605];
-        for (a, b) in grad_output.get_flat().iter().zip(expected.iter()) {
+        // Test backward with non-uniform upstream gradient: p_i * (g_i - sum_j(p_j * g_j))
+        let upstream = Tensor::single(vec![0.0, 0.0, 0.0, 0.0, 1.0]);
+        let grad_output = softmax.backward(&input, &upstream);
+        let dot = expected[4];
+        let expected_grad: Vec<f32> = expected
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| p * ((if i == 4 { 1.0 } else { 0.0 }) - dot))
+            .collect();
+        for (a, b) in grad_output.get_flat().iter().zip(expected_grad.iter()) {
             assert!((a - b).abs() < 1e-6);
         }
     }
@@ -749,7 +755,8 @@ mod tests {
         }
 
         // Test backward
-        let grad_output = tanh.backward(&input);
+        let upstream = Tensor::single(vec![1.0; 5]);
+        let grad_output = tanh.backward(&input, &upstream);
         let expected = vec![
             0.07065082485316447,
             0.4199743416140261,
@@ -772,7 +779,8 @@ mod tests {
         assert_eq!(output.get_flat(), input.get_flat());
 
         // Test backward
-        let grad_output = linear.backward(&input);
+        let upstream = Tensor::single(vec![1.0; 5]);
+        let grad_output = linear.backward(&input, &upstream);
         let expected = vec![1.0, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(grad_output.get_flat(), expected);
     }

@@ -286,9 +286,22 @@ impl Deconvolution {
         input: &tensor::Tensor,
         output: &tensor::Tensor,
     ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
-        let gradient = gradient.get_triple(&self.outputs);
-        let derivative = self.activation.backward(&output).get_triple(&self.outputs);
-        let delta = tensor::hadamard3d(&gradient, &derivative, (self.scale)(self.loops));
+        let scale = (self.scale)(self.loops);
+        let delta = match self.activation {
+            activation::Function::Softmax(_) => {
+                let mut delta = self.activation.backward(output, gradient);
+                delta.mul_scalar_inplace(scale);
+                delta.get_triple(&self.outputs)
+            }
+            _ => {
+                let derivative = self
+                    .activation
+                    .backward(output, gradient)
+                    .get_triple(&self.outputs);
+                let gradient = gradient.get_triple(&self.outputs);
+                tensor::hadamard3d(&gradient, &derivative, scale)
+            }
+        };
 
         // Extracting the input and its dimensions.
         let input = input.get_triple(&self.inputs);
