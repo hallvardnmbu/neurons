@@ -3,7 +3,6 @@
 use crate::random;
 
 use std::sync::Arc;
-use std::time;
 
 pub type Scale = Arc<dyn Fn(f32) -> f32 + Send + Sync>;
 
@@ -406,12 +405,7 @@ impl Tensor {
     ///
     /// A new Tensor with the given shape filled with random values.
     pub fn random(shape: Shape, min: f32, max: f32) -> Self {
-        let mut generator = random::Generator::create(
-            time::SystemTime::now()
-                .duration_since(time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_micros() as u64,
-        );
+        let mut generator = random::Generator::seeded();
         match shape {
             Shape::Single(size) => Tensor {
                 shape,
@@ -1146,51 +1140,65 @@ impl Tensor {
         }
     }
 
-    /// Randomly set elements of the `Tensor` to zero with a given probability `dropout`.
-    pub fn dropout(&mut self, dropout: f32) {
-        let mut generator = random::Generator::create(12345);
-        match &mut self.data {
-            Data::Single(data) => {
-                for x in data.iter_mut() {
-                    if generator.generate(0.0, 1.0) < dropout {
-                        *x = 0.0;
-                    }
-                }
+    /// Randomly sets elements of the `Tensor` to zero with a given probability `dropout`,
+    /// scales kept elements by `1.0 / (1.0 - dropout)` (inverted dropout), and returns
+    /// the binary/scaled mask `Tensor`.
+    pub fn dropout(&mut self, dropout: f32) -> Self {
+        if dropout <= 0.0 {
+            return Tensor::ones(self.shape.clone());
+        }
+        if dropout >= 1.0 {
+            *self = Tensor::zeros(self.shape.clone());
+            return Tensor::zeros(self.shape.clone());
+        }
+
+        let mut generator = random::Generator::seeded();
+        let scale = 1.0 / (1.0 - dropout);
+        let mut step = |x: &mut f32| -> f32 {
+            if generator.generate(0.0, 1.0) < dropout {
+                *x = 0.0;
+                0.0
+            } else {
+                *x *= scale;
+                scale
             }
-            Data::Double(data) => {
-                for r in data.iter_mut() {
-                    for x in r.iter_mut() {
-                        if generator.generate(0.0, 1.0) < dropout {
-                            *x = 0.0;
-                        }
-                    }
-                }
-            }
-            Data::Triple(data) => {
-                for c in data.iter_mut() {
-                    for r in c.iter_mut() {
-                        for x in r.iter_mut() {
-                            if generator.generate(0.0, 1.0) < dropout {
-                                *x = 0.0;
-                            }
-                        }
-                    }
-                }
-            }
-            Data::Quadruple(data) => {
-                for b in data.iter_mut() {
-                    for c in b.iter_mut() {
-                        for r in c.iter_mut() {
-                            for x in r.iter_mut() {
-                                if generator.generate(0.0, 1.0) < dropout {
-                                    *x = 0.0;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        };
+
+        let mask_data = match &mut self.data {
+            Data::Single(data) => Data::Single(data.iter_mut().map(&mut step).collect()),
+            Data::Double(data) => Data::Double(
+                data.iter_mut()
+                    .map(|r| r.iter_mut().map(&mut step).collect())
+                    .collect(),
+            ),
+            Data::Triple(data) => Data::Triple(
+                data.iter_mut()
+                    .map(|c| {
+                        c.iter_mut()
+                            .map(|r| r.iter_mut().map(&mut step).collect())
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            Data::Quadruple(data) => Data::Quadruple(
+                data.iter_mut()
+                    .map(|b| {
+                        b.iter_mut()
+                            .map(|c| {
+                                c.iter_mut()
+                                    .map(|r| r.iter_mut().map(&mut step).collect())
+                                    .collect()
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
             _ => panic!("`Quintuple` is meant for maxpool indices."),
+        };
+
+        Tensor {
+            shape: self.shape.clone(),
+            data: mask_data,
         }
     }
 
@@ -1482,15 +1490,40 @@ mod tests {
     #[test]
     fn test_tensor_dropout() {
         let mut tensor = Tensor::single(vec![1.0, 2.0, 3.0]);
-        tensor.dropout(1.0);
+        let mask = tensor.dropout(1.0);
         assert_eq!(tensor.data, Data::Single(vec![0.0, 0.0, 0.0]));
+        assert_eq!(mask.data, Data::Single(vec![0.0, 0.0, 0.0]));
 
         let mut tensor = Tensor::triple(vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]]);
-        tensor.dropout(0.0);
+        let mask = tensor.dropout(0.0);
         assert_eq!(
             tensor.data,
             Data::Triple(vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]])
         );
+        assert_eq!(
+            mask.data,
+            Data::Triple(vec![vec![vec![1.0, 1.0], vec![1.0, 1.0]]])
+        );
+
+        // Inverted dropout: kept elements are scaled by 1 / (1 - p), and mask matches.
+        let p = 0.5;
+        let expected_scale = 1.0 / (1.0 - p);
+        let original = vec![2.0; 64];
+        let mut a = Tensor::single(original.clone());
+        let mask_a = a.dropout(p);
+        assert_eq!(mask_a.shape, a.shape);
+
+        let a_vals = a.get_flat();
+        let mask_vals = mask_a.get_flat();
+        for ((&orig, &dropped), &m) in original.iter().zip(a_vals.iter()).zip(mask_vals.iter()) {
+            assert!(m == 0.0 || (m - expected_scale).abs() < 1e-6);
+            assert!((dropped - orig * m).abs() < 1e-6);
+        }
+
+        // Dynamic seeding: consecutive dropout calls produce distinct masks.
+        let mut b = Tensor::single(original);
+        let mask_b = b.dropout(p);
+        assert_ne!(mask_a.data, mask_b.data);
     }
 
     #[test]
