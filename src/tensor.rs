@@ -79,69 +79,35 @@ pub enum Data {
     NestedOptional(Vec<Option<Tensor>>),
 }
 
+fn slices_eq<T, F>(a: &[T], b: &[T], mut eq: F) -> bool
+where
+    F: FnMut(&T, &T) -> bool,
+{
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| eq(x, y))
+}
+
 impl PartialEq for Data {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Data::Single(a), Data::Single(b)) => {
-                for (x, y) in a.iter().zip(b.iter()) {
-                    if (x - y).abs() >= 1e-5 {
-                        return false;
-                    }
-                }
-                true
-            }
+            (Data::Single(a), Data::Single(b)) => slices_eq(a, b, |x, y| (x - y).abs() < 1e-5),
             (Data::Double(a), Data::Double(b)) => {
-                for (i, c) in a.iter().enumerate() {
-                    for (j, r) in c.iter().enumerate() {
-                        if (r - b[i][j]).abs() >= 1e-5 {
-                            return false;
-                        }
-                    }
-                }
-                true
+                slices_eq(a, b, |ra, rb| slices_eq(ra, rb, |x, y| (x - y).abs() < 1e-5))
             }
-            (Data::Triple(a), Data::Triple(b)) => {
-                for (i, c) in a.iter().enumerate() {
-                    for (j, r) in c.iter().enumerate() {
-                        for (k, x) in r.iter().enumerate() {
-                            if (x - b[i][j][k]).abs() >= 1e-5 {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                true
-            }
-            (Data::Quadruple(a), Data::Quadruple(b)) => {
-                for (i, c) in a.iter().enumerate() {
-                    for (j, r) in c.iter().enumerate() {
-                        for (k, x) in r.iter().enumerate() {
-                            for (l, y) in x.iter().enumerate() {
-                                if (y - b[i][j][k][l]).abs() >= 1e-5 {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                }
-                true
-            }
-            (Data::Quintuple(a), Data::Quintuple(b)) => {
-                for (a1, b1) in a.iter().zip(b.iter()) {
-                    for (a2, b2) in a1.iter().zip(b1.iter()) {
-                        for (a3, b3) in a2.iter().zip(b2.iter()) {
-                            for (a4, b4) in a3.iter().zip(b3.iter()) {
-                                for (a5, b5) in a4.iter().zip(b4.iter()) {
-                                    if a5 != b5 {
-                                        return false;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                true
-            }
+            (Data::Triple(a), Data::Triple(b)) => slices_eq(a, b, |ca, cb| {
+                slices_eq(ca, cb, |ra, rb| slices_eq(ra, rb, |x, y| (x - y).abs() < 1e-5))
+            }),
+            (Data::Quadruple(a), Data::Quadruple(b)) => slices_eq(a, b, |da, db| {
+                slices_eq(da, db, |ca, cb| {
+                    slices_eq(ca, cb, |ra, rb| slices_eq(ra, rb, |x, y| (x - y).abs() < 1e-5))
+                })
+            }),
+            (Data::Quintuple(a), Data::Quintuple(b)) => slices_eq(a, b, |a1, b1| {
+                slices_eq(a1, b1, |a2, b2| {
+                    slices_eq(a2, b2, |a3, b3| slices_eq(a3, b3, |a4, b4| a4 == b4))
+                })
+            }),
+            (Data::Nested(a), Data::Nested(b)) => a == b,
+            (Data::NestedOptional(a), Data::NestedOptional(b)) => a == b,
             _ => false,
         }
     }
@@ -292,7 +258,7 @@ impl std::fmt::Display for Data {
 ///
 /// * `shape` - The `Shape` of the Tensor.
 /// * `data` - The `Data` of the Tensor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Tensor {
     pub shape: Shape,
     pub data: Data,
@@ -1877,5 +1843,74 @@ mod tests {
             }
             _ => panic!("Expected NestedOptional"),
         }
+    }
+
+    #[test]
+    fn test_data_partial_eq_length_mismatches_and_nested() {
+        assert_ne!(Data::Single(vec![1.0]), Data::Single(vec![1.0, 2.0]));
+        assert_ne!(Data::Single(vec![1.0, 2.0]), Data::Single(vec![1.0]));
+
+        assert_ne!(
+            Data::Double(vec![vec![1.0, 2.0]]),
+            Data::Double(vec![vec![1.0, 2.0], vec![3.0, 4.0]])
+        );
+        assert_ne!(
+            Data::Double(vec![vec![1.0, 2.0], vec![3.0, 4.0]]),
+            Data::Double(vec![vec![1.0, 2.0]])
+        );
+        assert_ne!(
+            Data::Double(vec![vec![1.0, 2.0]]),
+            Data::Double(vec![vec![1.0]])
+        );
+
+        assert_ne!(
+            Data::Triple(vec![vec![vec![1.0, 2.0]]]),
+            Data::Triple(vec![vec![vec![1.0]]])
+        );
+        assert_ne!(
+            Data::Triple(vec![vec![vec![1.0]], vec![vec![2.0]]]),
+            Data::Triple(vec![vec![vec![1.0]]])
+        );
+
+        assert_ne!(
+            Data::Quadruple(vec![vec![vec![vec![1.0, 2.0]]]]),
+            Data::Quadruple(vec![vec![vec![vec![1.0]]]])
+        );
+        assert_ne!(
+            Data::Quadruple(vec![vec![vec![vec![1.0]]], vec![vec![vec![2.0]]]]),
+            Data::Quadruple(vec![vec![vec![vec![1.0]]]])
+        );
+
+        assert_ne!(
+            Data::Quintuple(vec![vec![vec![vec![vec![(0, 1)]]]]]),
+            Data::Quintuple(vec![vec![vec![vec![vec![(0, 1), (1, 2)]]]]])
+        );
+        assert_eq!(
+            Data::Quintuple(vec![vec![vec![vec![vec![(0, 1)]]]]]),
+            Data::Quintuple(vec![vec![vec![vec![vec![(0, 1)]]]]])
+        );
+
+        let t1 = Tensor::single(vec![1.0, 2.0]);
+        let t1_copy = Tensor::single(vec![1.0, 2.0]);
+        let t2 = Tensor::single(vec![1.0, 3.0]);
+
+        assert_eq!(
+            Data::Nested(vec![t1.clone()]),
+            Data::Nested(vec![t1_copy.clone()])
+        );
+        assert_ne!(Data::Nested(vec![t1.clone()]), Data::Nested(vec![t2.clone()]));
+        assert_ne!(
+            Data::Nested(vec![t1.clone()]),
+            Data::Nested(vec![t1.clone(), t2.clone()])
+        );
+
+        assert_eq!(
+            Data::NestedOptional(vec![Some(t1.clone()), None]),
+            Data::NestedOptional(vec![Some(t1_copy), None])
+        );
+        assert_ne!(
+            Data::NestedOptional(vec![Some(t1.clone()), None]),
+            Data::NestedOptional(vec![None, Some(t1)])
+        );
     }
 }
