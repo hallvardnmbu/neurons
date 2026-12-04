@@ -1337,9 +1337,11 @@ impl Network {
                     tensor::Tensor::single(vec![0.0; 0]),
                     None,
                 ),
-                Layer::Feedback(block) => {
-                    block.backward(&gradients.last().unwrap(), &feedbacks.pop().unwrap())
-                }
+                Layer::Feedback(block) => block.backward(
+                    &gradients.last().unwrap(),
+                    &feedbacks.pop().unwrap(),
+                    maxpools[idx].as_ref(),
+                ),
             };
 
             // If the layer a skip connection, store the combined

@@ -500,6 +500,7 @@ impl Feedback {
     ///
     /// * `gradient` - The gradient tensor::Tensor to the layer.
     /// * `inbetween` - The intermediate tensors of the forward pass.
+    /// * `maxpools` - The optional nested maxpool indices from the forward pass.
     ///
     /// # Returns
     ///
@@ -508,14 +509,20 @@ impl Feedback {
         &self,
         gradient: &tensor::Tensor,
         inbetween: &Vec<tensor::Tensor>,
+        maxpools: Option<&tensor::Tensor>,
     ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
         // We need to un-nest the input and output tensors (see `forward`).
         let unactivated = inbetween[0].unnested();
         let activated = inbetween[1].unnested();
+        let maxpools = maxpools.map(|m| m.unnestedoptional());
 
         let mut gradients: Vec<tensor::Tensor> = vec![gradient.clone()];
         let mut weight_gradients: Vec<tensor::Tensor> = Vec::new();
         let mut bias_gradients: Vec<Option<tensor::Tensor>> = Vec::new();
+        let mut combined_gradients: HashMap<usize, tensor::Tensor> = HashMap::new();
+        if self.connect.contains_key(&self.layers.len()) {
+            combined_gradients.insert(self.layers.len(), gradient.clone());
+        }
 
         let mut connect: HashMap<usize, Vec<usize>> = HashMap::new();
         for (key, value) in self.connect.iter() {
@@ -535,24 +542,7 @@ impl Feedback {
             let input: &tensor::Tensor = &activated[idx];
             let output: &tensor::Tensor = &unactivated[idx];
 
-            // Check for skip connections.
-            // Add the gradient of the skip connection to the current gradient.
-            if connect.contains_key(&idx) {
-                for j in connect[&idx].iter() {
-                    let mut idx = *j;
-                    if j == &self.layers.len() {
-                        // If the skip connection is the last layer (i.e., output);
-                        // * Account for this by using the output gradient (i.e., gradients[0]).
-                        // * Equivalent to `layers.len() - (layers.len() - 1) - 1 = 0` (below).
-                        idx = idx - 1;
-                    }
-                    let gradient = gradients[self.layers.len() - idx - 1].clone();
-                    gradients.last_mut().unwrap().add_inplace(&gradient);
-                }
-                // TODO: Handle accumulation methods.
-            }
-
-            let (gradient, wg, bg) = match layer {
+            let (mut gradient, wg, bg) = match layer {
                 network::Layer::Dense(layer) => {
                     layer.backward(&gradients.last().unwrap(), input, output)
                 }
@@ -562,8 +552,35 @@ impl Feedback {
                 network::Layer::Deconvolution(layer) => {
                     layer.backward(&gradients.last().unwrap(), input, output)
                 }
+                network::Layer::Maxpool(layer) => (
+                    layer.backward(
+                        &gradients.last().unwrap(),
+                        maxpools
+                            .as_ref()
+                            .and_then(|m| m[idx].as_ref())
+                            .expect("Maxpool indices are missing."),
+                    ),
+                    tensor::Tensor::single(vec![0.0; 0]),
+                    None,
+                ),
                 _ => panic!("Unsupported layer type."),
             };
+
+            // Save `dL/d(input of layer idx)` before adding outgoing skip gradients from `idx`,
+            // so incoming skip connections targeting `idx` receive only the branch gradient.
+            if self.connect.contains_key(&idx) {
+                combined_gradients.insert(idx, gradient.clone());
+            }
+
+            // Check for skip connections.
+            // Add the gradient of the skip connection to the current input gradient.
+            if let Some(targets) = connect.get(&idx) {
+                for &j in targets {
+                    let skip_grad = &combined_gradients[&j];
+                    gradient.add_inplace(skip_grad);
+                }
+                // TODO: Handle accumulation methods.
+            }
 
             gradients.push(gradient);
             weight_gradients.push(wg);
@@ -585,42 +602,76 @@ impl Feedback {
     ) {
         let mut weight_gradients = weight_gradients.unnested();
         let mut bias_gradients = bias_gradients.unnestedoptional();
+        let num_layers = self.layers.len();
 
-        // Update the weights and biases of the layers.
-        self.layers
-            .iter_mut()
-            .rev()
-            .enumerate()
-            .for_each(|(i, layer)| match layer {
+        // Average gradients across coupled copies, run one optimizer step on the
+        // representative copy, and copy the updated weights/biases to all copies.
+        for couple in self.coupled.iter() {
+            let rep_idx = couple[0];
+            let rep_grad_idx = num_layers - 1 - rep_idx;
+            let count = couple.len() as f32;
+
+            // Average weight gradients into `weight_gradients[rep_grad_idx]`.
+            if couple.len() > 1 {
+                let mut wg_sum = weight_gradients[rep_grad_idx].clone();
+                let mut bg_sum = bias_gradients[rep_grad_idx].clone();
+
+                for &idx in &couple[1..] {
+                    let grad_idx = num_layers - 1 - idx;
+                    if !matches!(self.layers[rep_idx], network::Layer::Maxpool(_)) {
+                        wg_sum.add_inplace(&weight_gradients[grad_idx]);
+                    }
+                    if let (Some(b_sum), Some(b_other)) = (&mut bg_sum, &bias_gradients[grad_idx]) {
+                        b_sum.add_inplace(b_other);
+                    }
+                }
+
+                if !matches!(self.layers[rep_idx], network::Layer::Maxpool(_)) {
+                    wg_sum.div_scalar_inplace(count);
+                    weight_gradients[rep_grad_idx] = wg_sum;
+                }
+                if let Some(b_sum) = &mut bg_sum {
+                    b_sum.div_scalar_inplace(count);
+                }
+                bias_gradients[rep_grad_idx] = bg_sum;
+            }
+
+            // Apply a single optimizer step to the representative layer.
+            match &mut self.layers[rep_idx] {
                 network::Layer::Dense(layer) => {
                     self.optimizer.update(
-                        i,
+                        rep_grad_idx,
                         0,
                         false,
                         stepnr,
                         &mut layer.weights,
-                        &mut weight_gradients[i],
+                        &mut weight_gradients[rep_grad_idx],
                     );
 
                     if let Some(bias) = &mut layer.bias {
                         self.optimizer.update(
-                            i,
+                            rep_grad_idx,
                             0,
                             true,
                             stepnr,
                             bias,
-                            &mut bias_gradients[i].as_mut().unwrap(),
-                        )
+                            bias_gradients[rep_grad_idx].as_mut().unwrap(),
+                        );
                     }
                 }
                 network::Layer::Convolution(layer) => {
                     for (f, (filter, gradient)) in layer
                         .kernels
                         .iter_mut()
-                        .zip(weight_gradients[i].quadruple_to_vec_triple().iter_mut())
+                        .zip(
+                            weight_gradients[rep_grad_idx]
+                                .quadruple_to_vec_triple()
+                                .iter_mut(),
+                        )
                         .enumerate()
                     {
-                        self.optimizer.update(i, f, false, stepnr, filter, gradient);
+                        self.optimizer
+                            .update(rep_grad_idx, f, false, stepnr, filter, gradient);
                         // TODO: Add bias term here.
                     }
                 }
@@ -628,117 +679,52 @@ impl Feedback {
                     for (f, (filter, gradient)) in layer
                         .kernels
                         .iter_mut()
-                        .zip(weight_gradients[i].quadruple_to_vec_triple().iter_mut())
+                        .zip(
+                            weight_gradients[rep_grad_idx]
+                                .quadruple_to_vec_triple()
+                                .iter_mut(),
+                        )
                         .enumerate()
                     {
-                        self.optimizer.update(i, f, false, stepnr, filter, gradient);
+                        self.optimizer
+                            .update(rep_grad_idx, f, false, stepnr, filter, gradient);
                         // TODO: Add bias term here.
                     }
                 }
                 network::Layer::Maxpool(_) => {}
                 network::Layer::Feedback(_) => panic!("Feedback layers are not supported."),
-            });
-
-        // Couple respective layers.
-        // Iterates through `self.coupled` and updates the weights and biases to match.
-        for couple in self.coupled.iter() {
-            let mut count: f32 = 0.0;
-            let mut weights: Vec<tensor::Tensor> = Vec::new();
-            let mut biases: Vec<tensor::Tensor> = Vec::new();
-
-            // Add the weights and biases of the coupled layers.
-            for idx in couple.iter() {
-                match &self.layers[*idx] {
-                    network::Layer::Dense(layer) => {
-                        weights.push(layer.weights.clone());
-                        if let Some(bias) = &layer.bias {
-                            biases.push(bias.clone());
-                        }
-                    }
-                    network::Layer::Convolution(layer) => {
-                        weights.push(tensor::Tensor::nested(layer.kernels.clone()));
-                    }
-                    network::Layer::Deconvolution(layer) => {
-                        weights.push(tensor::Tensor::nested(layer.kernels.clone()));
-                    }
-                    _ => continue,
-                }
-                count += 1.0;
             }
 
-            let mut weight: tensor::Tensor = weights.remove(0);
-            let mut bias: Option<tensor::Tensor> = if biases.is_empty() {
-                None
-            } else {
-                Some(biases.remove(0))
-            };
-            match self.accumulation {
-                Accumulation::Add => {
-                    for w in weights.iter() {
-                        weight.add_inplace(w);
-                    }
-                    if let Some(bias) = &mut bias {
-                        for b in biases.iter() {
-                            bias.add_inplace(b);
-                        }
-                    }
-                }
-                Accumulation::Multiply => {
-                    for w in weights.iter() {
-                        weight.mul_inplace(w);
-                    }
-                    if let Some(bias) = &mut bias {
-                        for b in biases.iter() {
-                            bias.mul_inplace(b);
-                        }
-                    }
-                }
-                Accumulation::Subtract => {
-                    for w in weights.iter() {
-                        weight.sub_inplace(w);
-                    }
-                    if let Some(bias) = &mut bias {
-                        for b in biases.iter() {
-                            bias.sub_inplace(b);
-                        }
-                    }
-                }
-                Accumulation::Mean => {
-                    for w in weights.iter() {
-                        weight.add_inplace(w);
-                    }
-                    if let Some(bias) = &mut bias {
-                        for b in biases.iter() {
-                            bias.add_inplace(b);
-                        }
-                    }
-                    weight.div_scalar_inplace(count);
-                    if let Some(b) = &mut bias {
-                        b.div_scalar_inplace(count);
-                    }
-                }
-                Accumulation::Overwrite => {
-                    // Do nothing?
-                    unimplemented!("Overwrite accumulation is not implemented.")
-                }
-            }
-
-            // Update the weights and biases of the coupled layers.
-            for i in couple.iter() {
-                match &mut self.layers[*i] {
-                    network::Layer::Dense(layer) => {
-                        layer.weights = weight.clone();
-                        if let Some(b) = &mut layer.bias {
-                            *b = bias.clone().unwrap();
-                        }
-                    }
+            // Copy updated parameters from the representative layer to all coupled copies.
+            if couple.len() > 1 {
+                let (updated_weights, updated_bias) = match &self.layers[rep_idx] {
+                    network::Layer::Dense(layer) => (layer.weights.clone(), layer.bias.clone()),
                     network::Layer::Convolution(layer) => {
-                        layer.kernels = weight.unnested();
+                        (tensor::Tensor::nested(layer.kernels.clone()), None)
                     }
                     network::Layer::Deconvolution(layer) => {
-                        layer.kernels = weight.unnested();
+                        (tensor::Tensor::nested(layer.kernels.clone()), None)
                     }
-                    _ => continue,
+                    network::Layer::Maxpool(_) => continue,
+                    network::Layer::Feedback(_) => panic!("Feedback layers are not supported."),
+                };
+
+                for &idx in &couple[1..] {
+                    match &mut self.layers[idx] {
+                        network::Layer::Dense(layer) => {
+                            layer.weights = updated_weights.clone();
+                            if let Some(b) = &mut layer.bias {
+                                *b = updated_bias.clone().unwrap();
+                            }
+                        }
+                        network::Layer::Convolution(layer) => {
+                            layer.kernels = updated_weights.unnested();
+                        }
+                        network::Layer::Deconvolution(layer) => {
+                            layer.kernels = updated_weights.unnested();
+                        }
+                        _ => continue,
+                    }
                 }
             }
         }
@@ -881,12 +867,14 @@ mod tests {
         let layers = vec![network::Layer::Dense(layer)];
         let feedback = Feedback::create(layers.clone(), 1, false, false, Accumulation::Add);
         let input = tensor::Tensor::single(vec![1.0, 2.0, 3.0]);
-        let (_, _, _, intermediate_unactivated, intermediate_activated) = feedback.forward(&input);
+        let (_, _, maxpool, intermediate_unactivated, intermediate_activated) =
+            feedback.forward(&input);
         let gradient = tensor::Tensor::single(vec![0.1, 0.2, 0.3]);
 
         let (input_gradient, weight_gradient, bias_gradient) = feedback.backward(
             &gradient,
             &vec![intermediate_unactivated, intermediate_activated],
+            Some(&maxpool),
         );
 
         assert_eq_shape!(input_gradient.shape, tensor::Shape::Single(3));
@@ -958,11 +946,18 @@ mod tests {
             Accumulation::Add,
             Accumulation::Subtract,
             Accumulation::Multiply,
-            // Accumulation::Overwrite,
+            Accumulation::Overwrite,
             Accumulation::Mean,
         ] {
             let mut feedback =
                 Feedback::create(layers.clone(), 3, false, false, accumulation.clone());
+            let init_weights = match &feedback.layers[0] {
+                network::Layer::Dense(layer) => match &layer.weights.data {
+                    tensor::Data::Double(d) => d.concat(),
+                    _ => panic!("Expected Double weights"),
+                },
+                _ => panic!("Invalid layer type"),
+            };
             feedback.update(1, &mut weight_gradient, &mut bias_gradient);
 
             let (weight, bias) = match &feedback.layers[0] {
@@ -970,7 +965,24 @@ mod tests {
                 _ => panic!("Invalid layer type"),
             };
 
-            // Check if weights and biases have been updated
+            // Default optimizer is SGD(lr=0.1). Averaged weight gradient for row 0 is (0.1+0.1+0.7)/3 = 0.3, etc.
+            let avg_wg = [0.3, 0.4, 0.5, 0.4, 0.5, 0.6, 0.5, 0.6, 0.7];
+            let actual_w = match &weight.data {
+                tensor::Data::Double(d) => d.concat(),
+                _ => panic!("Expected Double weights"),
+            };
+            for ((w0, g), w1) in init_weights.iter().zip(avg_wg.iter()).zip(actual_w.iter()) {
+                let expected = w0 - 0.1 * g;
+                assert!(
+                    (w1 - expected).abs() < 1e-5,
+                    "Weight mismatch for {}: got {}, expected {}",
+                    accumulation,
+                    w1,
+                    expected
+                );
+            }
+
+            // Check if weights and biases are identical across all coupled copies
             for i in 0..3 {
                 match &feedback.layers[i] {
                     network::Layer::Dense(layer) => {
@@ -985,5 +997,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_feedback_backward_inskips_and_outskips() {
+        for (inskips, outskips) in [(true, false), (false, true), (true, true)] {
+            let mut l0 = dense::Dense::create(
+                tensor::Shape::Single(2),
+                tensor::Shape::Single(2),
+                &activation::Activation::Linear,
+                false,
+                None,
+            );
+            l0.weights = tensor::Tensor::double(vec![vec![0.4, -0.3], vec![0.2, 0.7]]);
+            let mut l1 = dense::Dense::create(
+                tensor::Shape::Single(2),
+                tensor::Shape::Single(2),
+                &activation::Activation::Linear,
+                false,
+                None,
+            );
+            l1.weights = tensor::Tensor::double(vec![vec![-0.5, 0.6], vec![0.3, -0.2]]);
+
+            let feedback = Feedback::create(
+                vec![network::Layer::Dense(l0), network::Layer::Dense(l1)],
+                2,
+                inskips,
+                outskips,
+                Accumulation::Add,
+            );
+
+            let input = tensor::Tensor::single(vec![1.2, -0.8]);
+            let out_grad = tensor::Tensor::single(vec![1.0, -0.5]);
+            let (_, _, maxpool, pre, post) = feedback.forward(&input);
+            let (in_grad, _, _) = feedback.backward(&out_grad, &vec![pre, post], Some(&maxpool));
+
+            // Finite-difference check on input gradient.
+            let eps = 1e-3;
+            let loss = |x: &tensor::Tensor| -> f32 {
+                let (_, act, _, _, _) = feedback.forward(x);
+                let out = act.get_flat();
+                let g = out_grad.get_flat();
+                out.iter().zip(g.iter()).map(|(o, gi)| o * gi).sum()
+            };
+
+            let analytical = in_grad.get_flat();
+            for j in 0..2 {
+                let mut x_plus = input.get_flat();
+                let mut x_minus = input.get_flat();
+                x_plus[j] += eps;
+                x_minus[j] -= eps;
+                let fd = (loss(&tensor::Tensor::single(x_plus))
+                    - loss(&tensor::Tensor::single(x_minus)))
+                    / (2.0 * eps);
+                assert!(
+                    (analytical[j] - fd).abs() < 1e-3,
+                    "inskips={}, outskips={}, idx={}: analytical={}, fd={}",
+                    inskips,
+                    outskips,
+                    j,
+                    analytical[j],
+                    fd
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_feedback_backward_maxpool() {
+        let mut net = network::Network::new(tensor::Shape::Triple(1, 4, 4));
+        net.feedback(
+            vec![
+                Layer::Convolution(
+                    1,
+                    activation::Activation::ReLU,
+                    (3, 3),
+                    (1, 1),
+                    (1, 1),
+                    (1, 1),
+                    None,
+                ),
+                Layer::Maxpool((2, 2), (2, 2)),
+                Layer::Deconvolution(
+                    1,
+                    activation::Activation::ReLU,
+                    (2, 2),
+                    (2, 2),
+                    (0, 0),
+                    None,
+                ),
+            ],
+            2,
+            false,
+            false,
+            Accumulation::Add,
+        );
+
+        let input = tensor::Tensor::triple(vec![vec![
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![5.0, 6.0, 7.0, 8.0],
+            vec![9.0, 10.0, 11.0, 12.0],
+            vec![13.0, 14.0, 15.0, 16.0],
+        ]]);
+        let target = input.clone();
+        net.learn(&vec![&input], &vec![&target], None, 1, 1, None);
     }
 }
