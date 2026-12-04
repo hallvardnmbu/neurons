@@ -603,10 +603,10 @@ impl Network {
     /// * `infrom` - The index of the layer to connect from (input).
     /// * `into` - The index of the layer to connect to (input).
     pub fn connect(&mut self, infrom: usize, into: usize) {
-        if infrom > self.layers.len() || into >= self.layers.len() || infrom > into {
+        if infrom >= self.layers.len() || into >= self.layers.len() || infrom >= into {
             panic!("Invalid layer indices for skip connection.");
-        } else if self.connect.contains_key(&infrom) {
-            panic!("Skip connection already exists for layer {}", infrom);
+        } else if self.connect.contains_key(&into) {
+            panic!("Skip connection already exists for layer {}", into);
         }
 
         let from = match &self.layers[infrom] {
@@ -1005,6 +1005,38 @@ impl Network {
     /// * A vector of activated tensors.
     /// * A vector of maxpool tensors.
     /// * A nested vector of intermediate feedback block tensors.
+    /// Combine the main tensor `main` with a skip-connection tensor `skip`
+    /// according to `self.skipaccumulation`.
+    fn combine_skip(&self, main: &tensor::Tensor, skip: &tensor::Tensor) -> tensor::Tensor {
+        let mut x = main.clone();
+        let mut _x = skip.clone();
+        if _x.shape != x.shape {
+            _x = _x.reshape(x.shape.clone());
+        }
+
+        match self.skipaccumulation {
+            feedback::Accumulation::Add => {
+                x.add_inplace(&_x);
+            }
+            feedback::Accumulation::Subtract => {
+                x.sub_inplace(&_x);
+            }
+            feedback::Accumulation::Multiply => {
+                x.mul_inplace(&_x);
+            }
+            feedback::Accumulation::Overwrite => {
+                x = _x;
+            }
+            feedback::Accumulation::Mean => {
+                x.mean_inplace(&vec![&_x]);
+            }
+            #[allow(unreachable_patterns)]
+            _ => unimplemented!("Accumulation method not implemented."),
+        }
+
+        x
+    }
+
     pub fn forward(
         &self,
         input: &tensor::Tensor,
@@ -1023,33 +1055,8 @@ impl Network {
             let mut x = activated.last().unwrap().clone();
 
             // Check if the layer should account for a skip connection.
-            if self.connect.contains_key(&i) {
-                // Extracting the tensor from the layer with the corresponding index.
-                // Reshaping it in case the connection is across shape types.
-                let mut _x = activated[self.connect[&i]].clone();
-                if _x.shape != x.shape {
-                    _x = _x.reshape(x.shape.clone());
-                }
-
-                match self.skipaccumulation {
-                    feedback::Accumulation::Add => {
-                        x.add_inplace(&_x);
-                    }
-                    feedback::Accumulation::Subtract => {
-                        x.sub_inplace(&_x);
-                    }
-                    feedback::Accumulation::Multiply => {
-                        x.mul_inplace(&_x);
-                    }
-                    feedback::Accumulation::Overwrite => {
-                        x = _x;
-                    }
-                    feedback::Accumulation::Mean => {
-                        x.mean_inplace(&vec![&_x]);
-                    }
-                    #[allow(unreachable_patterns)]
-                    _ => unimplemented!("Accumulation method not implemented."),
-                }
+            if let Some(&from_idx) = self.connect.get(&i) {
+                x = self.combine_skip(&x, &activated[from_idx]);
             }
 
             // Perform the forward pass of the current layer.
@@ -1291,16 +1298,23 @@ impl Network {
         let mut weight_gradient: Vec<tensor::Tensor> = Vec::new();
         let mut bias_gradient: Vec<Option<tensor::Tensor>> = Vec::new();
 
-        let mut connect = HashMap::new();
-        for (key, value) in self.connect.iter() {
-            // {to: from} -> {from: to}
-            connect.insert(value, key);
+        let mut connect: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (&to, &from) in self.connect.iter() {
+            // {to: from} -> {from: [to1, ...]}
+            connect.entry(from).or_default().push(to);
         }
+        let mut combined_gradients: HashMap<usize, tensor::Tensor> = HashMap::new();
 
         self.layers.iter().rev().enumerate().for_each(|(i, layer)| {
             let idx = self.layers.len() - i - 1;
 
-            let input: &tensor::Tensor = &activated[idx];
+            let combined_input;
+            let input: &tensor::Tensor = if let Some(&from_idx) = self.connect.get(&idx) {
+                combined_input = self.combine_skip(&activated[idx], &activated[from_idx]);
+                &combined_input
+            } else {
+                &activated[idx]
+            };
             let output: &tensor::Tensor = &preactivated[idx];
 
             let (mut gradient, wg, bg) = match layer {
@@ -1328,12 +1342,58 @@ impl Network {
                 }
             };
 
-            // Check for skip- or loopback connections.
-            // Add the gradient of the skip connection to the current gradient.
-            if connect.contains_key(&idx) {
-                let gradient2 = gradients[self.layers.len() - *connect[&idx]].clone();
-                gradient.add_inplace(&gradient2.reshape(gradient.shape.clone()));
-                // TODO: Handle accumulation methods?
+            // If the layer a skip connection, store the combined
+            // input gradient for the skip and adjust main `gradient`.
+            if let Some(&from_idx) = self.connect.get(&idx) {
+                combined_gradients.insert(idx, gradient.clone());
+                match self.skipaccumulation {
+                    feedback::Accumulation::Add | feedback::Accumulation::Subtract => {}
+                    feedback::Accumulation::Mean => {
+                        gradient.div_scalar_inplace(2.0);
+                    }
+                    feedback::Accumulation::Multiply => {
+                        let mut x_skip = activated[from_idx].clone();
+                        if x_skip.shape != gradient.shape {
+                            x_skip = x_skip.reshape(gradient.shape.clone());
+                        }
+                        gradient.mul_inplace(&x_skip);
+                    }
+                    feedback::Accumulation::Overwrite => {
+                        gradient = tensor::Tensor::zeros(gradient.shape.clone());
+                    }
+                    #[allow(unreachable_patterns)]
+                    _ => unimplemented!("Accumulation method not implemented."),
+                }
+            }
+
+            // If the input has one or more skip connections,
+            // accumulate the gradients from all targets.
+            if let Some(targets) = connect.get(&idx) {
+                for &to_idx in targets {
+                    let mut grad_skip = combined_gradients[&to_idx].clone();
+                    match self.skipaccumulation {
+                        feedback::Accumulation::Add | feedback::Accumulation::Overwrite => {}
+                        feedback::Accumulation::Subtract => {
+                            grad_skip.mul_scalar_inplace(-1.0);
+                        }
+                        feedback::Accumulation::Mean => {
+                            grad_skip.div_scalar_inplace(2.0);
+                        }
+                        feedback::Accumulation::Multiply => {
+                            let mut x_main = activated[to_idx].clone();
+                            if x_main.shape != grad_skip.shape {
+                                x_main = x_main.reshape(grad_skip.shape.clone());
+                            }
+                            grad_skip.mul_inplace(&x_main);
+                        }
+                        #[allow(unreachable_patterns)]
+                        _ => unimplemented!("Accumulation method not implemented."),
+                    }
+                    if grad_skip.shape != gradient.shape {
+                        grad_skip = grad_skip.reshape(gradient.shape.clone());
+                    }
+                    gradient.add_inplace(&grad_skip);
+                }
             }
 
             gradients.push(gradient);
@@ -2385,6 +2445,127 @@ mod tests {
                 }
             }
             _ => (),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid layer indices for skip connection.")]
+    fn test_connect_self_skip_panics() {
+        let mut network = Network::new(tensor::Shape::Single(2));
+        network.dense(2, activation::Activation::Linear, false, None);
+        network.dense(2, activation::Activation::Linear, false, None);
+        network.connect(1, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Skip connection already exists for layer 1")]
+    fn test_connect_duplicate_target_panics() {
+        let mut network = Network::new(tensor::Shape::Single(2));
+        network.dense(2, activation::Activation::Linear, false, None);
+        network.dense(2, activation::Activation::Linear, false, None);
+        network.connect(0, 1);
+        network.connect(0, 1);
+    }
+
+    #[test]
+    fn test_skip_connection_backward_all_accumulations() {
+        let modes = [
+            feedback::Accumulation::Add,
+            feedback::Accumulation::Subtract,
+            feedback::Accumulation::Mean,
+            feedback::Accumulation::Multiply,
+            feedback::Accumulation::Overwrite,
+        ];
+
+        for mode in modes {
+            let mut network = Network::new(tensor::Shape::Single(2));
+            network.dense(2, activation::Activation::Linear, false, None);
+            network.dense(2, activation::Activation::Linear, false, None);
+            network.dense(2, activation::Activation::Linear, false, None);
+            network.dense(2, activation::Activation::Linear, false, None);
+
+            // Deterministic distinct weights for each layer.
+            let init_weights = [
+                vec![vec![0.4, -0.3], vec![0.2, 0.7]],
+                vec![vec![-0.5, 0.6], vec![0.3, -0.2]],
+                vec![vec![0.8, 0.1], vec![-0.4, 0.5]],
+                vec![vec![0.2, -0.6], vec![0.7, 0.3]],
+            ];
+            for (layer, w) in network.layers.iter_mut().zip(init_weights.iter()) {
+                if let Layer::Dense(ref mut dense) = layer {
+                    dense.weights = tensor::Tensor::double(w.clone());
+                }
+            }
+
+            // Two targets (2 and 3) sharing the same source (1).
+            network.connect(1, 2);
+            network.connect(1, 3);
+            network.set_accumulation(mode.clone(), feedback::Accumulation::Add);
+
+            let input = tensor::Tensor::single(vec![1.2, -0.8]);
+            let (pre, post, max, fbs) = network.forward(&input);
+            let out_grad = tensor::Tensor::single(vec![1.0, -0.5]);
+            let (weight_gradients, _) = network.backward(out_grad.clone(), &pre, &post, &max, fbs);
+
+            // Finite-difference check on every weight in every layer.
+            let eps = 1e-3;
+            let loss = |net: &Network| -> f32 {
+                let (_, post, _, _) = net.forward(&input);
+                let out = post.last().unwrap().get_flat();
+                let g = out_grad.get_flat();
+                out.iter().zip(g.iter()).map(|(o, gi)| o * gi).sum()
+            };
+
+            let n_layers = network.layers.len();
+            for l in 0..n_layers {
+                let analytical = match &weight_gradients[n_layers - 1 - l].data {
+                    tensor::Data::Double(d) => d.clone(),
+                    _ => panic!("Expected Double tensor"),
+                };
+                for r in 0..2 {
+                    for c in 0..2 {
+                        let orig = match &network.layers[l] {
+                            Layer::Dense(d) => match &d.weights.data {
+                                tensor::Data::Double(w) => w[r][c],
+                                _ => panic!(),
+                            },
+                            _ => panic!(),
+                        };
+
+                        if let Layer::Dense(ref mut d) = network.layers[l] {
+                            if let tensor::Data::Double(ref mut w) = d.weights.data {
+                                w[r][c] = orig + eps;
+                            }
+                        }
+                        let l_plus = loss(&network);
+
+                        if let Layer::Dense(ref mut d) = network.layers[l] {
+                            if let tensor::Data::Double(ref mut w) = d.weights.data {
+                                w[r][c] = orig - eps;
+                            }
+                        }
+                        let l_minus = loss(&network);
+
+                        if let Layer::Dense(ref mut d) = network.layers[l] {
+                            if let tensor::Data::Double(ref mut w) = d.weights.data {
+                                w[r][c] = orig;
+                            }
+                        }
+
+                        let numerical = (l_plus - l_minus) / (2.0 * eps);
+                        assert!(
+                            (analytical[r][c] - numerical).abs() < 1e-2,
+                            "mode={} layer={} [{},{}]: analytical={} numerical={}",
+                            mode,
+                            l,
+                            r,
+                            c,
+                            analytical[r][c],
+                            numerical
+                        );
+                    }
+                }
+            }
         }
     }
 }
