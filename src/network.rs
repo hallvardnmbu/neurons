@@ -939,7 +939,7 @@ impl Network {
                     .into_par_iter()
                     .fold(
                         || (Vec::new(), Vec::new(), 0.0_f32, 0_usize),
-                        |acc, (input, target)| {
+                        |mut acc, (input, target)| {
                             let (preactivated, activated, maxpools, feedbacks) =
                                 self.forward(input);
                             let (loss, gradient) =
@@ -949,15 +949,29 @@ impl Network {
                                 panic!("Loss is NaN. Aborting.");
                             }
 
-                            let (wg, bg) = self.backward(
-                                gradient,
-                                &preactivated,
-                                &activated,
-                                &maxpools,
-                                feedbacks,
-                            );
-
-                            merge_gradients(acc, (wg, bg, loss, 1))
+                            if acc.3 == 0 {
+                                let (wg, bg) = self.backward(
+                                    gradient,
+                                    &preactivated,
+                                    &activated,
+                                    &maxpools,
+                                    feedbacks,
+                                );
+                                (wg, bg, loss, 1)
+                            } else {
+                                self.backward_into(
+                                    gradient,
+                                    &preactivated,
+                                    &activated,
+                                    &maxpools,
+                                    feedbacks,
+                                    &mut acc.0,
+                                    &mut acc.1,
+                                );
+                                acc.2 += loss;
+                                acc.3 += 1;
+                                acc
+                            }
                         },
                     )
                     .reduce(|| (Vec::new(), Vec::new(), 0.0_f32, 0_usize), merge_gradients);
@@ -1415,8 +1429,41 @@ impl Network {
         preactivated: &Vec<tensor::Tensor>,
         activated: &Vec<tensor::Tensor>,
         maxpools: &Vec<Option<tensor::Tensor>>,
-        mut feedbacks: Vec<Vec<tensor::Tensor>>,
+        feedbacks: Vec<Vec<tensor::Tensor>>,
     ) -> (Vec<tensor::Tensor>, Vec<Option<tensor::Tensor>>) {
+        self.backward_impl(gradient, preactivated, activated, maxpools, feedbacks, None)
+            .expect("backward_impl with None must return gradients")
+    }
+
+    fn backward_into(
+        &self,
+        gradient: tensor::Tensor,
+        preactivated: &Vec<tensor::Tensor>,
+        activated: &Vec<tensor::Tensor>,
+        maxpools: &Vec<Option<tensor::Tensor>>,
+        feedbacks: Vec<Vec<tensor::Tensor>>,
+        weight_acc: &mut [tensor::Tensor],
+        bias_acc: &mut [Option<tensor::Tensor>],
+    ) {
+        self.backward_impl(
+            gradient,
+            preactivated,
+            activated,
+            maxpools,
+            feedbacks,
+            Some((weight_acc, bias_acc)),
+        );
+    }
+
+    fn backward_impl(
+        &self,
+        gradient: tensor::Tensor,
+        preactivated: &Vec<tensor::Tensor>,
+        activated: &Vec<tensor::Tensor>,
+        maxpools: &Vec<Option<tensor::Tensor>>,
+        mut feedbacks: Vec<Vec<tensor::Tensor>>,
+        mut acc: Option<(&mut [tensor::Tensor], &mut [Option<tensor::Tensor>])>,
+    ) -> Option<(Vec<tensor::Tensor>, Vec<Option<tensor::Tensor>>)> {
         let mut gradients: Vec<tensor::Tensor> = vec![gradient];
         let mut weight_gradient: Vec<tensor::Tensor> = Vec::new();
         let mut bias_gradient: Vec<Option<tensor::Tensor>> = Vec::new();
@@ -1435,31 +1482,54 @@ impl Network {
             };
             let output: &tensor::Tensor = &preactivated[idx];
 
-            let (mut gradient, wg, bg) = match layer {
-                Layer::Dense(layer) => layer.backward(&gradients.last().unwrap(), input, output),
-                Layer::Convolution(layer) => {
-                    layer.backward(&gradients.last().unwrap(), input, output)
-                }
-                Layer::Deconvolution(layer) => {
-                    layer.backward(&gradients.last().unwrap(), input, output)
-                }
-                Layer::Maxpool(layer) => (
-                    layer.backward(
-                        &gradients.last().unwrap(),
-                        if let Some(max) = &maxpools[idx] {
-                            max
-                        } else {
-                            panic!("Maxpool indices are missing.")
-                        },
-                    ),
-                    tensor::Tensor::single(vec![0.0; 0]),
-                    None,
+            let mut gradient = match (layer, &mut acc) {
+                (Layer::Dense(layer), Some((wg_acc, bg_acc))) => layer.backward_into(
+                    gradients.last().unwrap(),
+                    input,
+                    output,
+                    &mut wg_acc[i],
+                    &mut bg_acc[i],
                 ),
-                Layer::Feedback(block) => block.backward(
-                    &gradients.last().unwrap(),
-                    &feedbacks.pop().unwrap(),
-                    maxpools[idx].as_ref(),
-                ),
+                (other_layer, acc_opt) => {
+                    let (grad, wg, bg) = match other_layer {
+                        Layer::Dense(layer) => {
+                            layer.backward(gradients.last().unwrap(), input, output)
+                        }
+                        Layer::Convolution(layer) => {
+                            layer.backward(gradients.last().unwrap(), input, output)
+                        }
+                        Layer::Deconvolution(layer) => {
+                            layer.backward(gradients.last().unwrap(), input, output)
+                        }
+                        Layer::Maxpool(layer) => (
+                            layer.backward(
+                                gradients.last().unwrap(),
+                                if let Some(max) = &maxpools[idx] {
+                                    max
+                                } else {
+                                    panic!("Maxpool indices are missing.")
+                                },
+                            ),
+                            tensor::Tensor::single(vec![0.0; 0]),
+                            None,
+                        ),
+                        Layer::Feedback(block) => block.backward(
+                            gradients.last().unwrap(),
+                            &feedbacks.pop().unwrap(),
+                            maxpools[idx].as_ref(),
+                        ),
+                    };
+                    if let Some((wg_acc, bg_acc)) = acc_opt {
+                        wg_acc[i].add_inplace(&wg);
+                        if let (Some(acc_b), Some(b)) = (&mut bg_acc[i], &bg) {
+                            acc_b.add_inplace(b);
+                        }
+                    } else {
+                        weight_gradient.push(wg);
+                        bias_gradient.push(bg);
+                    }
+                    grad
+                }
             };
 
             // If the layer a skip connection, store the combined
@@ -1517,11 +1587,13 @@ impl Network {
             }
 
             gradients.push(gradient);
-            weight_gradient.push(wg);
-            bias_gradient.push(bg);
         });
 
-        (weight_gradient, bias_gradient)
+        if acc.is_some() {
+            None
+        } else {
+            Some((weight_gradient, bias_gradient))
+        }
     }
 
     /// Update the weights and biases of the network using the given gradients.

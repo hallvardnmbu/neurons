@@ -135,30 +135,22 @@ impl Dense {
         (pre, post)
     }
 
-    /// Applies the backward pass of the layer to the gradient vector.
-    ///
-    /// # Arguments
-    ///
-    /// * `gradient` - The gradient `tensor::Tensor` to the layer.
-    /// * `input` - The input `tensor::Tensor` to the layer.
-    /// * `output` - The output `tensor::Tensor` of the layer.
-    ///
-    /// # Returns
-    ///
-    /// The input-, weight- and bias gradient of the layer.
-    pub fn backward(
+    fn compute_delta(
         &self,
         gradient: &tensor::Tensor,
-        input: &tensor::Tensor,
         output: &tensor::Tensor,
-    ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
+    ) -> tensor::Tensor {
+        let owned_gradient;
         let gradient = match &gradient.shape {
             tensor::Shape::Single(_) => gradient,
-            tensor::Shape::Triple(_, _, _) => &gradient.flatten(),
+            tensor::Shape::Triple(_, _, _) => {
+                owned_gradient = gradient.flatten();
+                &owned_gradient
+            }
             _ => panic!("Invalid gradient shape."),
         };
         let scale = self.scale_factor;
-        let delta = match self.activation {
+        match self.activation {
             activation::Function::Softmax(_) => {
                 let mut delta = self.activation.backward(output, gradient);
                 if scale != 1.0 {
@@ -178,18 +170,104 @@ impl Dense {
                 delta.hadamard(gradient, scale);
                 delta
             }
+        }
+    }
+
+    fn input_gradient(&self, delta: &[f32]) -> tensor::Tensor {
+        let weights = match &self.weights.data {
+            tensor::Data::Double(w) => w,
+            _ => panic!("Invalid weights shape."),
+        };
+        let in_dim = match self.inputs {
+            tensor::Shape::Single(n) => n,
+            _ => panic!("Invalid input shape."),
+        };
+        let mut input_grad = vec![0.0_f32; in_dim];
+        for (w_row, &d) in weights.iter().zip(delta.iter()) {
+            for (ig, &w) in input_grad.iter_mut().zip(w_row.iter()) {
+                *ig += d * w;
+            }
+        }
+        tensor::Tensor::single(input_grad)
+    }
+
+    /// Applies the backward pass of the layer to the gradient vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `gradient` - The gradient `tensor::Tensor` to the layer.
+    /// * `input` - The input `tensor::Tensor` to the layer.
+    /// * `output` - The output `tensor::Tensor` of the layer.
+    ///
+    /// # Returns
+    ///
+    /// The input-, weight- and bias gradient of the layer.
+    pub fn backward(
+        &self,
+        gradient: &tensor::Tensor,
+        input: &tensor::Tensor,
+        output: &tensor::Tensor,
+    ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
+        let delta = self.compute_delta(gradient, output);
+        let delta_slice = match &delta.data {
+            tensor::Data::Single(v) => v.as_slice(),
+            _ => panic!("Invalid delta shape."),
+        };
+        let input_slice = match &input.data {
+            tensor::Data::Single(v) => v.as_slice(),
+            _ => panic!("Invalid input shape."),
         };
 
-        let weight_gradient = delta.product(input);
-
-        let bias_gradient: Option<tensor::Tensor> = match self.bias {
-            Some(_) => Some(delta.clone()),
-            None => None,
+        let wg_data: Vec<Vec<f32>> = delta_slice
+            .iter()
+            .map(|&d| input_slice.iter().map(|&inp| d * inp).collect())
+            .collect();
+        let weight_gradient = tensor::Tensor {
+            shape: self.weights.shape.clone(),
+            data: tensor::Data::Double(wg_data),
         };
-
-        let input_gradient = self.weights.transpose().dot(&delta);
+        let bias_gradient = self.bias.as_ref().map(|_| delta.clone());
+        let input_gradient = self.input_gradient(delta_slice);
 
         (input_gradient, weight_gradient, bias_gradient)
+    }
+
+    /// Applies the backward pass of the layer, accumulating the weight and bias
+    /// gradients into preallocated buffers and returning the input gradient.
+    pub fn backward_into(
+        &self,
+        gradient: &tensor::Tensor,
+        input: &tensor::Tensor,
+        output: &tensor::Tensor,
+        weight_grad_acc: &mut tensor::Tensor,
+        bias_grad_acc: &mut Option<tensor::Tensor>,
+    ) -> tensor::Tensor {
+        let delta = self.compute_delta(gradient, output);
+        let delta_slice = match &delta.data {
+            tensor::Data::Single(v) => v.as_slice(),
+            _ => panic!("Invalid delta shape."),
+        };
+        let input_slice = match &input.data {
+            tensor::Data::Single(v) => v.as_slice(),
+            _ => panic!("Invalid input shape."),
+        };
+
+        match &mut weight_grad_acc.data {
+            tensor::Data::Double(wg_rows) => {
+                for (wg_row, &d) in wg_rows.iter_mut().zip(delta_slice.iter()) {
+                    for (wg, &inp) in wg_row.iter_mut().zip(input_slice.iter()) {
+                        *wg += d * inp;
+                    }
+                }
+            }
+            _ => panic!("Invalid weight gradient shape."),
+        }
+
+        if let Some(bg) = bias_grad_acc {
+            bg.add_inplace(&delta);
+        }
+
+        self.input_gradient(delta_slice)
     }
 }
 
@@ -297,5 +375,82 @@ mod tests {
             assert!((d - (p - y)).abs() < 1e-4, "expected {}, got {}", p - y, d);
         }
         assert!(delta[1] < -0.99, "true class gradient underflowed/shrunk: {}", delta[1]);
+    }
+
+    #[test]
+    fn test_backward_nonsymmetric_and_accumulate_into() {
+        let mut dense = Dense::create(
+            tensor::Shape::Single(3),
+            tensor::Shape::Single(2),
+            &Activation::Linear,
+            true,
+            None,
+        );
+        dense.weights = tensor::Tensor::double(vec![vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]]);
+        dense.bias = Some(tensor::Tensor::single(vec![0.0, 0.0]));
+        dense.scale_factor = 0.5;
+
+        let samples = [
+            (
+                tensor::Tensor::single(vec![1.5, -0.5, 2.0]),
+                tensor::Tensor::single(vec![2.0, -1.0]),
+            ),
+            (
+                tensor::Tensor::single(vec![-1.0, 3.0, 0.5]),
+                tensor::Tensor::single(vec![0.5, 4.0]),
+            ),
+        ];
+
+        let mut expected_wg = tensor::Tensor::zeros(tensor::Shape::Double(2, 3));
+        let mut expected_bg = tensor::Tensor::zeros(tensor::Shape::Single(2));
+        let mut acc_wg = tensor::Tensor::zeros(tensor::Shape::Double(2, 3));
+        let mut acc_bg = Some(tensor::Tensor::zeros(tensor::Shape::Single(2)));
+
+        for (input, gradient) in &samples {
+            let (_, post) = dense.forward(input);
+            let (ig_ref, wg_ref, bg_ref) = dense.backward(gradient, input, &post);
+            let ig_into =
+                dense.backward_into(gradient, input, &post, &mut acc_wg, &mut acc_bg);
+
+            assert_eq!(ig_into.data, ig_ref.data);
+            expected_wg.add_inplace(&wg_ref);
+            expected_bg.add_inplace(bg_ref.as_ref().unwrap());
+        }
+
+        assert_eq!(acc_wg.data, expected_wg.data);
+        assert_eq!(acc_bg.unwrap().data, expected_bg.data);
+
+        // Verify W^T * delta for sample 0: delta = 0.5 * [2.0, -1.0] = [1.0, -0.5]
+        // W^T * [1.0, -0.5] = [1*1 - 0.5*4, 1*2 - 0.5*5, 1*3 - 0.5*6] = [-1.0, -0.5, 0.0]
+        let (_, post0) = dense.forward(&samples[0].0);
+        let (ig0, _, _) = dense.backward(&samples[0].1, &samples[0].0, &post0);
+        assert_eq_data!(ig0.data, tensor::Data::Single(vec![-1.0, -0.5, 0.0]));
+    }
+
+    #[test]
+    fn test_backward_into_no_bias() {
+        let mut dense = Dense::create(
+            tensor::Shape::Single(2),
+            tensor::Shape::Single(2),
+            &Activation::ReLU,
+            false,
+            None,
+        );
+        dense.weights = tensor::Tensor::double(vec![vec![1.0, -2.0], vec![3.0, 4.0]]);
+
+        let input = tensor::Tensor::single(vec![2.0, 1.0]);
+        let (pre, _) = dense.forward(&input);
+        let gradient = tensor::Tensor::single(vec![1.0, -1.0]);
+
+        let (ig_ref, wg_ref, bg_ref) = dense.backward(&gradient, &input, &pre);
+        assert!(bg_ref.is_none());
+
+        let mut acc_wg = tensor::Tensor::zeros(tensor::Shape::Double(2, 2));
+        let mut acc_bg = None;
+        let ig_into = dense.backward_into(&gradient, &input, &pre, &mut acc_wg, &mut acc_bg);
+
+        assert!(acc_bg.is_none());
+        assert_eq!(ig_into.data, ig_ref.data);
+        assert_eq!(acc_wg.data, wg_ref.data);
     }
 }
