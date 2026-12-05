@@ -157,6 +157,213 @@ impl Optimizer {
             }
         };
     }
+
+    /// Splits the optimizer into per-layer updaters so independent layers can be updated in parallel.
+    pub(crate) fn layer_updaters(&mut self, num_layers: usize) -> Vec<LayerOptimizer<'_>> {
+        match self {
+            Optimizer::SGD(sgd) => (0..num_layers).map(|_| LayerOptimizer::SGD(sgd)).collect(),
+            Optimizer::SGDM(sgdm) => sgdm
+                .velocity
+                .iter_mut()
+                .map(|velocity| LayerOptimizer::SGDM {
+                    learning_rate: sgdm.learning_rate,
+                    momentum: sgdm.momentum,
+                    dampening: sgdm.dampening,
+                    decay: sgdm.decay,
+                    velocity,
+                })
+                .collect(),
+            Optimizer::Adam(adam) => adam
+                .momentum
+                .iter_mut()
+                .zip(adam.velocity.iter_mut())
+                .map(|(momentum, velocity)| LayerOptimizer::Adam {
+                    learning_rate: adam.learning_rate,
+                    beta1: adam.beta1,
+                    beta2: adam.beta2,
+                    epsilon: adam.epsilon,
+                    decay: adam.decay,
+                    momentum,
+                    velocity,
+                })
+                .collect(),
+            Optimizer::AdamW(adamw) => adamw
+                .momentum
+                .iter_mut()
+                .zip(adamw.velocity.iter_mut())
+                .map(|(momentum, velocity)| LayerOptimizer::AdamW {
+                    learning_rate: adamw.learning_rate,
+                    beta1: adamw.beta1,
+                    beta2: adamw.beta2,
+                    epsilon: adamw.epsilon,
+                    decay: adamw.decay,
+                    momentum,
+                    velocity,
+                })
+                .collect(),
+            Optimizer::RMSprop(rmsprop) => rmsprop
+                .velocity
+                .iter_mut()
+                .zip(rmsprop.gradient.iter_mut())
+                .zip(rmsprop.buffer.iter_mut())
+                .map(|((velocity, gradient), buffer)| LayerOptimizer::RMSprop {
+                    learning_rate: rmsprop.learning_rate,
+                    alpha: rmsprop.alpha,
+                    epsilon: rmsprop.epsilon,
+                    decay: rmsprop.decay,
+                    momentum: rmsprop.momentum,
+                    centered: rmsprop.centered,
+                    velocity,
+                    gradient,
+                    buffer,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Per-layer mutable view into an [`Optimizer`] for parallel layer updates.
+pub(crate) enum LayerOptimizer<'a> {
+    SGD(&'a SGD),
+    SGDM {
+        learning_rate: f32,
+        momentum: f32,
+        dampening: f32,
+        decay: Option<f32>,
+        velocity: &'a mut [Vec<tensor::Tensor>],
+    },
+    Adam {
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        decay: Option<f32>,
+        momentum: &'a mut [Vec<tensor::Tensor>],
+        velocity: &'a mut [Vec<tensor::Tensor>],
+    },
+    AdamW {
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        decay: f32,
+        momentum: &'a mut [Vec<tensor::Tensor>],
+        velocity: &'a mut [Vec<tensor::Tensor>],
+    },
+    RMSprop {
+        learning_rate: f32,
+        alpha: f32,
+        epsilon: f32,
+        decay: Option<f32>,
+        momentum: Option<f32>,
+        centered: bool,
+        velocity: &'a mut [Vec<tensor::Tensor>],
+        gradient: &'a mut [Vec<tensor::Tensor>],
+        buffer: &'a mut [Vec<tensor::Tensor>],
+    },
+}
+
+impl LayerOptimizer<'_> {
+    /// Updates a single parameter tensor for this layer.
+    pub(crate) fn update(
+        &mut self,
+        filter: usize,
+        bias: bool,
+        stepnr: i32,
+        values: &mut tensor::Tensor,
+        gradients: &mut tensor::Tensor,
+    ) {
+        match self {
+            LayerOptimizer::SGD(sgd) => sgd.update_layer(values, gradients),
+            LayerOptimizer::SGDM {
+                learning_rate,
+                momentum,
+                dampening,
+                decay,
+                velocity,
+            } => SGDM::update_layer(
+                *learning_rate,
+                *momentum,
+                *dampening,
+                *decay,
+                velocity,
+                filter,
+                bias,
+                stepnr,
+                values,
+                gradients,
+            ),
+            LayerOptimizer::Adam {
+                learning_rate,
+                beta1,
+                beta2,
+                epsilon,
+                decay,
+                momentum,
+                velocity,
+            } => Adam::update_layer(
+                *learning_rate,
+                *beta1,
+                *beta2,
+                *epsilon,
+                *decay,
+                momentum,
+                velocity,
+                filter,
+                bias,
+                stepnr,
+                values,
+                gradients,
+            ),
+            LayerOptimizer::AdamW {
+                learning_rate,
+                beta1,
+                beta2,
+                epsilon,
+                decay,
+                momentum,
+                velocity,
+            } => AdamW::update_layer(
+                *learning_rate,
+                *beta1,
+                *beta2,
+                *epsilon,
+                *decay,
+                momentum,
+                velocity,
+                filter,
+                bias,
+                stepnr,
+                values,
+                gradients,
+            ),
+            LayerOptimizer::RMSprop {
+                learning_rate,
+                alpha,
+                epsilon,
+                decay,
+                momentum,
+                centered,
+                velocity,
+                gradient,
+                buffer,
+            } => RMSprop::update_layer(
+                *learning_rate,
+                *alpha,
+                *epsilon,
+                *decay,
+                *momentum,
+                *centered,
+                velocity,
+                gradient,
+                buffer,
+                filter,
+                bias,
+                values,
+                gradients,
+            ),
+        }
+    }
 }
 
 /// Stochastic gradient descent optimizer.
@@ -197,6 +404,10 @@ impl SGD {
     /// * `values` - The weights of the layer (with optional bias stacked vertically).
     /// * `gradients` - The gradients of the layer (with optional bias stacked vertically).
     pub fn update(&mut self, values: &mut tensor::Tensor, gradients: &mut tensor::Tensor) {
+        self.update_layer(values, gradients);
+    }
+
+    pub(crate) fn update_layer(&self, values: &mut tensor::Tensor, gradients: &mut tensor::Tensor) {
         match (&mut values.data, &mut gradients.data) {
             (tensor::Data::Single(weights), tensor::Data::Single(gradients)) => (0..weights.len())
                 .for_each(|i| {
@@ -300,27 +511,53 @@ impl SGDM {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
+        Self::update_layer(
+            self.learning_rate,
+            self.momentum,
+            self.dampening,
+            self.decay,
+            &mut self.velocity[layer],
+            filter,
+            bias,
+            stepnr,
+            values,
+            gradients,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_layer(
+        learning_rate: f32,
+        momentum: f32,
+        dampening: f32,
+        decay: Option<f32>,
+        velocity_layer: &mut [Vec<tensor::Tensor>],
+        filter: usize,
+        bias: bool,
+        stepnr: i32,
+        values: &mut tensor::Tensor,
+        gradients: &mut tensor::Tensor,
+    ) {
         match (
             &mut values.data,
             &mut gradients.data,
-            &mut self.velocity[layer][filter][bias as usize].data,
+            &mut velocity_layer[filter][bias as usize].data,
         ) {
             (
                 tensor::Data::Single(weights),
                 tensor::Data::Single(gradients),
                 tensor::Data::Single(velocity),
             ) => (0..weights.len()).for_each(|i| {
-                if let Some(decay) = self.decay {
+                if let Some(decay) = decay {
                     gradients[i] += decay * weights[i];
                 }
-                if stepnr > 1 && self.momentum != 0.0 {
-                    velocity[i] =
-                        velocity[i] * self.momentum + (1.0 - self.dampening) * gradients[i];
+                if stepnr > 1 && momentum != 0.0 {
+                    velocity[i] = velocity[i] * momentum + (1.0 - dampening) * gradients[i];
                     gradients[i] = velocity[i];
                 } else {
                     velocity[i] = gradients[i];
                 }
-                weights[i] -= self.learning_rate * gradients[i];
+                weights[i] -= learning_rate * gradients[i];
             }),
             (
                 tensor::Data::Double(weights),
@@ -328,17 +565,17 @@ impl SGDM {
                 tensor::Data::Double(velocity),
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
-                    if let Some(decay) = self.decay {
+                    if let Some(decay) = decay {
                         gradients[i][j] += decay * weights[i][j];
                     }
-                    if stepnr > 1 && self.momentum != 0.0 {
-                        velocity[i][j] = velocity[i][j] * self.momentum
-                            + (1.0 - self.dampening) * gradients[i][j];
+                    if stepnr > 1 && momentum != 0.0 {
+                        velocity[i][j] =
+                            velocity[i][j] * momentum + (1.0 - dampening) * gradients[i][j];
                         gradients[i][j] = velocity[i][j];
                     } else {
                         velocity[i][j] = gradients[i][j];
                     }
-                    weights[i][j] -= self.learning_rate * gradients[i][j];
+                    weights[i][j] -= learning_rate * gradients[i][j];
                 }
             }),
             (
@@ -348,17 +585,17 @@ impl SGDM {
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
                     for k in 0..weights[i][j].len() {
-                        if let Some(decay) = self.decay {
+                        if let Some(decay) = decay {
                             gradients[i][j][k] += decay * weights[i][j][k];
                         }
-                        if stepnr > 1 && self.momentum != 0.0 {
-                            velocity[i][j][k] = velocity[i][j][k] * self.momentum
-                                + (1.0 - self.dampening) * gradients[i][j][k];
+                        if stepnr > 1 && momentum != 0.0 {
+                            velocity[i][j][k] = velocity[i][j][k] * momentum
+                                + (1.0 - dampening) * gradients[i][j][k];
                             gradients[i][j][k] = velocity[i][j][k];
                         } else {
                             velocity[i][j][k] = gradients[i][j][k];
                         }
-                        weights[i][j][k] -= self.learning_rate * gradients[i][j][k];
+                        weights[i][j][k] -= learning_rate * gradients[i][j][k];
                     }
                 }
             }),
@@ -446,18 +683,48 @@ impl Adam {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
+        Self::update_layer(
+            self.learning_rate,
+            self.beta1,
+            self.beta2,
+            self.epsilon,
+            self.decay,
+            &mut self.momentum[layer],
+            &mut self.velocity[layer],
+            filter,
+            bias,
+            stepnr,
+            values,
+            gradients,
+        );
+    }
 
-        let one_minus_beta1 = 1.0 - self.beta1;
-        let one_minus_beta2 = 1.0 - self.beta2;
+    #[allow(clippy::too_many_arguments)]
+    fn update_layer(
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        decay: Option<f32>,
+        momentum_layer: &mut [Vec<tensor::Tensor>],
+        velocity_layer: &mut [Vec<tensor::Tensor>],
+        filter: usize,
+        bias: bool,
+        stepnr: i32,
+        values: &mut tensor::Tensor,
+        gradients: &mut tensor::Tensor,
+    ) {
+        let one_minus_beta1 = 1.0 - beta1;
+        let one_minus_beta2 = 1.0 - beta2;
 
-        let inv_bc1 = 1.0 / (1.0 - self.beta1.powi(stepnr));
-        let inv_bc2 = 1.0 / (1.0 - self.beta2.powi(stepnr));
+        let inv_bc1 = 1.0 / (1.0 - beta1.powi(stepnr));
+        let inv_bc2 = 1.0 / (1.0 - beta2.powi(stepnr));
 
         match (
             &mut values.data,
             &mut gradients.data,
-            &mut self.momentum[layer][filter][bias as usize].data,
-            &mut self.velocity[layer][filter][bias as usize].data,
+            &mut momentum_layer[filter][bias as usize].data,
+            &mut velocity_layer[filter][bias as usize].data,
         ) {
             (
                 tensor::Data::Single(weights),
@@ -465,16 +732,15 @@ impl Adam {
                 tensor::Data::Single(momentum),
                 tensor::Data::Single(velocity),
             ) => (0..weights.len()).for_each(|i| {
-                if let Some(decay) = self.decay {
+                if let Some(decay) = decay {
                     gradients[i] += decay * weights[i];
                 }
                 let gradient = gradients[i];
-                momentum[i] = momentum[i] * self.beta1 + gradient * one_minus_beta1;
-                velocity[i] =
-                    velocity[i] * self.beta2 + gradient * gradient * one_minus_beta2;
+                momentum[i] = momentum[i] * beta1 + gradient * one_minus_beta1;
+                velocity[i] = velocity[i] * beta2 + gradient * gradient * one_minus_beta2;
                 let m = momentum[i] * inv_bc1;
                 let v = velocity[i] * inv_bc2;
-                weights[i] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                weights[i] -= learning_rate * m / (v.sqrt() + epsilon);
             }),
             (
                 tensor::Data::Double(weights),
@@ -483,17 +749,16 @@ impl Adam {
                 tensor::Data::Double(velocity),
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
-                    if let Some(decay) = self.decay {
+                    if let Some(decay) = decay {
                         gradients[i][j] += decay * weights[i][j];
                     }
                     let gradient = gradients[i][j];
-                    momentum[i][j] =
-                        momentum[i][j] * self.beta1 + gradient * one_minus_beta1;
-                    velocity[i][j] = velocity[i][j] * self.beta2
-                        + gradient * gradient * one_minus_beta2;
+                    momentum[i][j] = momentum[i][j] * beta1 + gradient * one_minus_beta1;
+                    velocity[i][j] =
+                        velocity[i][j] * beta2 + gradient * gradient * one_minus_beta2;
                     let m = momentum[i][j] * inv_bc1;
                     let v = velocity[i][j] * inv_bc2;
-                    weights[i][j] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                    weights[i][j] -= learning_rate * m / (v.sqrt() + epsilon);
                 }
             }),
             (
@@ -504,17 +769,17 @@ impl Adam {
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
                     for k in 0..weights[i][j].len() {
-                        if let Some(decay) = self.decay {
+                        if let Some(decay) = decay {
                             gradients[i][j][k] += decay * weights[i][j][k];
                         }
                         let gradient = gradients[i][j][k];
-                        momentum[i][j][k] = momentum[i][j][k] * self.beta1
-                            + gradient * one_minus_beta1;
-                        velocity[i][j][k] = velocity[i][j][k] * self.beta2
+                        momentum[i][j][k] =
+                            momentum[i][j][k] * beta1 + gradient * one_minus_beta1;
+                        velocity[i][j][k] = velocity[i][j][k] * beta2
                             + gradient * gradient * one_minus_beta2;
                         let m = momentum[i][j][k] * inv_bc1;
                         let v = velocity[i][j][k] * inv_bc2;
-                        weights[i][j][k] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                        weights[i][j][k] -= learning_rate * m / (v.sqrt() + epsilon);
                     }
                 }
             }),
@@ -602,19 +867,50 @@ impl AdamW {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
-        let lr_decay = self.learning_rate * self.decay;
+        Self::update_layer(
+            self.learning_rate,
+            self.beta1,
+            self.beta2,
+            self.epsilon,
+            self.decay,
+            &mut self.momentum[layer],
+            &mut self.velocity[layer],
+            filter,
+            bias,
+            stepnr,
+            values,
+            gradients,
+        );
+    }
 
-        let one_minus_beta1 = 1.0 - self.beta1;
-        let one_minus_beta2 = 1.0 - self.beta2;
+    #[allow(clippy::too_many_arguments)]
+    fn update_layer(
+        learning_rate: f32,
+        beta1: f32,
+        beta2: f32,
+        epsilon: f32,
+        decay: f32,
+        momentum_layer: &mut [Vec<tensor::Tensor>],
+        velocity_layer: &mut [Vec<tensor::Tensor>],
+        filter: usize,
+        bias: bool,
+        stepnr: i32,
+        values: &mut tensor::Tensor,
+        gradients: &mut tensor::Tensor,
+    ) {
+        let lr_decay = learning_rate * decay;
 
-        let inv_bc1 = 1.0 / (1.0 - self.beta1.powi(stepnr));
-        let inv_bc2 = 1.0 / (1.0 - self.beta2.powi(stepnr));
+        let one_minus_beta1 = 1.0 - beta1;
+        let one_minus_beta2 = 1.0 - beta2;
+
+        let inv_bc1 = 1.0 / (1.0 - beta1.powi(stepnr));
+        let inv_bc2 = 1.0 / (1.0 - beta2.powi(stepnr));
 
         match (
             &mut values.data,
             &mut gradients.data,
-            &mut self.momentum[layer][filter][bias as usize].data,
-            &mut self.velocity[layer][filter][bias as usize].data,
+            &mut momentum_layer[filter][bias as usize].data,
+            &mut velocity_layer[filter][bias as usize].data,
         ) {
             (
                 tensor::Data::Single(weights),
@@ -624,12 +920,11 @@ impl AdamW {
             ) => (0..weights.len()).for_each(|i| {
                 weights[i] -= lr_decay * weights[i];
                 let gradient = gradients[i];
-                momentum[i] = momentum[i] * self.beta1 + gradient * one_minus_beta1;
-                velocity[i] =
-                    velocity[i] * self.beta2 + gradient * gradient * one_minus_beta2;
+                momentum[i] = momentum[i] * beta1 + gradient * one_minus_beta1;
+                velocity[i] = velocity[i] * beta2 + gradient * gradient * one_minus_beta2;
                 let m = momentum[i] * inv_bc1;
                 let v = velocity[i] * inv_bc2;
-                weights[i] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                weights[i] -= learning_rate * m / (v.sqrt() + epsilon);
             }),
             (
                 tensor::Data::Double(weights),
@@ -640,13 +935,12 @@ impl AdamW {
                 for j in 0..weights[i].len() {
                     weights[i][j] -= lr_decay * weights[i][j];
                     let gradient = gradients[i][j];
-                    momentum[i][j] =
-                        momentum[i][j] * self.beta1 + gradient * one_minus_beta1;
-                    velocity[i][j] = velocity[i][j] * self.beta2
-                        + gradient * gradient * one_minus_beta2;
+                    momentum[i][j] = momentum[i][j] * beta1 + gradient * one_minus_beta1;
+                    velocity[i][j] =
+                        velocity[i][j] * beta2 + gradient * gradient * one_minus_beta2;
                     let m = momentum[i][j] * inv_bc1;
                     let v = velocity[i][j] * inv_bc2;
-                    weights[i][j] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                    weights[i][j] -= learning_rate * m / (v.sqrt() + epsilon);
                 }
             }),
             (
@@ -659,13 +953,13 @@ impl AdamW {
                     for k in 0..weights[i][j].len() {
                         weights[i][j][k] -= lr_decay * weights[i][j][k];
                         let gradient = gradients[i][j][k];
-                        momentum[i][j][k] = momentum[i][j][k] * self.beta1
-                            + gradient * one_minus_beta1;
-                        velocity[i][j][k] = velocity[i][j][k] * self.beta2
+                        momentum[i][j][k] =
+                            momentum[i][j][k] * beta1 + gradient * one_minus_beta1;
+                        velocity[i][j][k] = velocity[i][j][k] * beta2
                             + gradient * gradient * one_minus_beta2;
                         let m = momentum[i][j][k] * inv_bc1;
                         let v = velocity[i][j][k] * inv_bc2;
-                        weights[i][j][k] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
+                        weights[i][j][k] -= learning_rate * m / (v.sqrt() + epsilon);
                     }
                 }
             }),
@@ -762,12 +1056,45 @@ impl RMSprop {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
+        Self::update_layer(
+            self.learning_rate,
+            self.alpha,
+            self.epsilon,
+            self.decay,
+            self.momentum,
+            self.centered,
+            &mut self.velocity[layer],
+            &mut self.gradient[layer],
+            &mut self.buffer[layer],
+            filter,
+            bias,
+            values,
+            gradients,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_layer(
+        learning_rate: f32,
+        alpha: f32,
+        epsilon: f32,
+        decay: Option<f32>,
+        momentum: Option<f32>,
+        centered: bool,
+        velocity_layer: &mut [Vec<tensor::Tensor>],
+        gradient_layer: &mut [Vec<tensor::Tensor>],
+        buffer_layer: &mut [Vec<tensor::Tensor>],
+        filter: usize,
+        bias: bool,
+        values: &mut tensor::Tensor,
+        gradients: &mut tensor::Tensor,
+    ) {
         match (
             &mut values.data,
             &mut gradients.data,
-            &mut self.velocity[layer][filter][bias as usize].data,
-            &mut self.gradient[layer][filter][bias as usize].data,
-            &mut self.buffer[layer][filter][bias as usize].data,
+            &mut velocity_layer[filter][bias as usize].data,
+            &mut gradient_layer[filter][bias as usize].data,
+            &mut buffer_layer[filter][bias as usize].data,
         ) {
             (
                 tensor::Data::Single(weights),
@@ -776,22 +1103,21 @@ impl RMSprop {
                 tensor::Data::Single(gradient),
                 tensor::Data::Single(buffer),
             ) => (0..weights.len()).for_each(|i| {
-                if let Some(decay) = self.decay {
+                if let Some(decay) = decay {
                     gradients[i] += decay * weights[i];
                 }
-                velocity[i] =
-                    self.alpha * velocity[i] + (1.0 - self.alpha) * gradients[i].powf(2.0);
+                velocity[i] = alpha * velocity[i] + (1.0 - alpha) * gradients[i].powf(2.0);
                 let mut v = velocity[i];
-                if self.centered {
-                    gradient[i] = self.alpha * gradient[i] + (1.0 - self.alpha) * gradients[i];
+                if centered {
+                    gradient[i] = alpha * gradient[i] + (1.0 - alpha) * gradients[i];
                     v -= gradient[i].powf(2.0);
                 }
 
-                if let Some(momentum) = self.momentum.filter(|&m| m > 0.0) {
-                    buffer[i] = momentum * buffer[i] + gradients[i] / (v.sqrt() + self.epsilon);
-                    weights[i] -= self.learning_rate * buffer[i];
+                if let Some(momentum) = momentum.filter(|&m| m > 0.0) {
+                    buffer[i] = momentum * buffer[i] + gradients[i] / (v.sqrt() + epsilon);
+                    weights[i] -= learning_rate * buffer[i];
                 } else {
-                    weights[i] -= self.learning_rate * gradients[i] / (v.sqrt() + self.epsilon);
+                    weights[i] -= learning_rate * gradients[i] / (v.sqrt() + epsilon);
                 }
             }),
             (
@@ -802,24 +1128,22 @@ impl RMSprop {
                 tensor::Data::Double(buffer),
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
-                    if let Some(decay) = self.decay {
+                    if let Some(decay) = decay {
                         gradients[i][j] += decay * weights[i][j];
                     }
-                    velocity[i][j] = self.alpha * velocity[i][j]
-                        + (1.0 - self.alpha) * gradients[i][j].powf(2.0);
+                    velocity[i][j] =
+                        alpha * velocity[i][j] + (1.0 - alpha) * gradients[i][j].powf(2.0);
                     let mut v = velocity[i][j];
-                    if self.centered {
-                        gradient[i][j] =
-                            self.alpha * gradient[i][j] + (1.0 - self.alpha) * gradients[i][j];
+                    if centered {
+                        gradient[i][j] = alpha * gradient[i][j] + (1.0 - alpha) * gradients[i][j];
                         v -= gradient[i][j].powf(2.0);
                     }
-                    if let Some(momentum) = self.momentum {
+                    if let Some(momentum) = momentum {
                         buffer[i][j] =
-                            momentum * buffer[i][j] + gradients[i][j] / (v.sqrt() + self.epsilon);
-                        weights[i][j] -= self.learning_rate * buffer[i][j];
+                            momentum * buffer[i][j] + gradients[i][j] / (v.sqrt() + epsilon);
+                        weights[i][j] -= learning_rate * buffer[i][j];
                     } else {
-                        weights[i][j] -=
-                            self.learning_rate * gradients[i][j] / (v.sqrt() + self.epsilon);
+                        weights[i][j] -= learning_rate * gradients[i][j] / (v.sqrt() + epsilon);
                     }
                 }
             }),
@@ -832,24 +1156,24 @@ impl RMSprop {
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
                     for k in 0..weights[i][j].len() {
-                        if let Some(decay) = self.decay {
+                        if let Some(decay) = decay {
                             gradients[i][j][k] += decay * weights[i][j][k];
                         }
-                        velocity[i][j][k] = self.alpha * velocity[i][j][k]
-                            + (1.0 - self.alpha) * gradients[i][j][k].powf(2.0);
+                        velocity[i][j][k] = alpha * velocity[i][j][k]
+                            + (1.0 - alpha) * gradients[i][j][k].powf(2.0);
                         let mut v = velocity[i][j][k];
-                        if self.centered {
-                            gradient[i][j][k] = self.alpha * gradient[i][j][k]
-                                + (1.0 - self.alpha) * gradients[i][j][k];
+                        if centered {
+                            gradient[i][j][k] =
+                                alpha * gradient[i][j][k] + (1.0 - alpha) * gradients[i][j][k];
                             v -= gradient[i][j][k].powf(2.0);
                         }
-                        if let Some(momentum) = self.momentum {
+                        if let Some(momentum) = momentum {
                             buffer[i][j][k] = momentum * buffer[i][j][k]
-                                + gradients[i][j][k] / (v.sqrt() + self.epsilon);
-                            weights[i][j][k] -= self.learning_rate * buffer[i][j][k];
+                                + gradients[i][j][k] / (v.sqrt() + epsilon);
+                            weights[i][j][k] -= learning_rate * buffer[i][j][k];
                         } else {
                             weights[i][j][k] -=
-                                self.learning_rate * gradients[i][j][k] / (v.sqrt() + self.epsilon);
+                                learning_rate * gradients[i][j][k] / (v.sqrt() + epsilon);
                         }
                     }
                 }

@@ -1674,40 +1674,30 @@ impl Network {
         mut weight_gradients: Vec<tensor::Tensor>,
         mut bias_gradients: Vec<Option<tensor::Tensor>>,
     ) {
+        let mut layer_optimizers = self.optimizer.layer_updaters(self.layers.len());
+
         self.layers
-            .iter_mut()
+            .par_iter_mut()
             .rev()
-            .enumerate()
-            .for_each(|(i, layer)| match layer {
+            .zip(weight_gradients.par_iter_mut())
+            .zip(bias_gradients.par_iter_mut())
+            .zip(layer_optimizers.par_iter_mut())
+            .for_each(|(((layer, wg), bg), opt)| match layer {
                 Layer::Dense(layer) => {
-                    self.optimizer.update(
-                        i,
-                        0,
-                        false,
-                        stepnr,
-                        &mut layer.weights,
-                        &mut weight_gradients[i],
-                    );
+                    opt.update(0, false, stepnr, &mut layer.weights, wg);
 
                     if let Some(bias) = &mut layer.bias {
-                        self.optimizer.update(
-                            i,
-                            0,
-                            true,
-                            stepnr,
-                            bias,
-                            &mut bias_gradients[i].as_mut().unwrap(),
-                        )
+                        opt.update(0, true, stepnr, bias, bg.as_mut().unwrap());
                     }
                 }
                 Layer::Convolution(layer) => {
                     for (f, (filter, gradient)) in layer
                         .kernels
                         .iter_mut()
-                        .zip(weight_gradients[i].quadruple_to_vec_triple().iter_mut())
+                        .zip(wg.quadruple_to_vec_triple().iter_mut())
                         .enumerate()
                     {
-                        self.optimizer.update(i, f, false, stepnr, filter, gradient);
+                        opt.update(f, false, stepnr, filter, gradient);
                         // TODO: Add bias term here.
                     }
                 }
@@ -1715,19 +1705,15 @@ impl Network {
                     for (f, (filter, gradient)) in layer
                         .kernels
                         .iter_mut()
-                        .zip(weight_gradients[i].quadruple_to_vec_triple().iter_mut())
+                        .zip(wg.quadruple_to_vec_triple().iter_mut())
                         .enumerate()
                     {
-                        self.optimizer.update(i, f, false, stepnr, filter, gradient);
+                        opt.update(f, false, stepnr, filter, gradient);
                         // TODO: Add bias term here.
                     }
                 }
                 Layer::Maxpool(_) => {}
-                Layer::Feedback(block) => block.update(
-                    stepnr,
-                    &mut weight_gradients[i],
-                    &mut bias_gradients[i].as_mut().unwrap(),
-                ),
+                Layer::Feedback(block) => block.update(stepnr, wg, bg.as_mut().unwrap()),
             });
     }
 
