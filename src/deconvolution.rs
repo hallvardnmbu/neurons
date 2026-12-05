@@ -219,32 +219,23 @@ impl Deconvolution {
         let ow = (iw - 1) * self.stride.1 - 2 * self.padding.1 + kw;
         let mut y = vec![vec![vec![0.0; ow]; oh]; kf];
 
+        // Precomputing valid kernel index ranges.
+        let ki_ranges = valid_kernel_ranges(ih, oh, kh, self.stride.0, self.padding.0);
+        let kj_ranges = valid_kernel_ranges(iw, ow, kw, self.stride.1, self.padding.1);
+
         // Deconvolving the input with the kernels.
         for k in 0..kf {
             for c in 0..kc {
                 for i in 0..ih {
+                    let base_i = i * self.stride.0;
                     for j in 0..iw {
-                        for ki in 0..kh {
-                            for kj in 0..kw {
-                                let oi = i * self.stride.0 + ki;
-                                let oi = match oi.checked_sub(self.padding.0) {
-                                    Some(value) => value,
-                                    None => {
-                                        continue;
-                                    }
-                                };
-
-                                let oj = j * self.stride.1 + kj;
-                                let oj = match oj.checked_sub(self.padding.1) {
-                                    Some(value) => value,
-                                    None => {
-                                        continue;
-                                    }
-                                };
-
-                                if oi < oh && oj < ow {
-                                    y[k][oi][oj] += x[c][i][j] * kernels[k][c][ki][kj];
-                                }
+                        let base_j = j * self.stride.1;
+                        let x_val = x[c][i][j];
+                        for ki in ki_ranges[i].clone() {
+                            let oi = base_i + ki - self.padding.0;
+                            for kj in kj_ranges[j].clone() {
+                                let oj = base_j + kj - self.padding.1;
+                                y[k][oi][oj] += x_val * kernels[k][c][ki][kj];
                             }
                         }
                     }
@@ -316,32 +307,23 @@ impl Deconvolution {
         let mut kgradient = vec![vec![vec![vec![0.0; kw]; kh]; kc]; kf];
         let mut igradient = vec![vec![vec![0.0; iw]; ih]; kc];
 
+        let ki_ranges = valid_kernel_ranges(ih, oh, kh, self.stride.0, self.padding.0);
+        let kj_ranges = valid_kernel_ranges(iw, ow, kw, self.stride.1, self.padding.1);
+
         for f in 0..kf {
             for c in 0..kc {
                 for h in 0..ih {
+                    let base_i = h * self.stride.0;
                     for w in 0..iw {
-                        for i in 0..kh {
-                            for j in 0..kw {
-                                let oi = h * self.stride.0 + i;
-                                let oi = match oi.checked_sub(self.padding.0) {
-                                    Some(value) => value,
-                                    None => {
-                                        continue;
-                                    }
-                                };
-
-                                let oj = w * self.stride.1 + j;
-                                let oj = match oj.checked_sub(self.padding.1) {
-                                    Some(value) => value,
-                                    None => {
-                                        continue;
-                                    }
-                                };
-
-                                if oi < oh && oj < ow {
-                                    igradient[c][h][w] += delta[f][oi][oj] * kernels[f][c][i][j];
-                                    kgradient[f][c][i][j] += delta[f][oi][oj] * input[c][h][w];
-                                }
+                        let base_j = w * self.stride.1;
+                        let in_val = input[c][h][w];
+                        for i in ki_ranges[h].clone() {
+                            let oi = base_i + i - self.padding.0;
+                            for j in kj_ranges[w].clone() {
+                                let oj = base_j + j - self.padding.1;
+                                let d = delta[f][oi][oj];
+                                igradient[c][h][w] += d * kernels[f][c][i][j];
+                                kgradient[f][c][i][j] += d * in_val;
                             }
                         }
                     }
@@ -355,6 +337,25 @@ impl Deconvolution {
             None,
         )
     }
+}
+
+/// Precomputes the valid kernel index range `[start, end)` for each input position
+/// such that `0 <= idx * stride + k - padding < output_len`.
+fn valid_kernel_ranges(
+    input_len: usize,
+    output_len: usize,
+    kernel_len: usize,
+    stride: usize,
+    padding: usize,
+) -> Vec<std::ops::Range<usize>> {
+    (0..input_len)
+        .map(|idx| {
+            let base = idx * stride;
+            let start = padding.saturating_sub(base);
+            let end = kernel_len.min((output_len + padding).saturating_sub(base));
+            start..end
+        })
+        .collect()
 }
 
 #[cfg(test)]
