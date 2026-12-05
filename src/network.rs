@@ -857,6 +857,11 @@ impl Network {
         let mut val_loss = Vec::new();
         let mut val_acc = Vec::new();
 
+        const MIN_DELTA: f32 = 1e-6;
+        let mut best_val_loss = f32::INFINITY;
+        let mut best_layers: Option<Vec<Layer>> = None;
+        let mut epochs_without_improvement: i32 = 0;
+
         // Split the input data into batches.
         let batches: Vec<(&[&tensor::Tensor], &[&tensor::Tensor])> = inputs
             .par_chunks(batch)
@@ -943,6 +948,14 @@ impl Network {
                 let (_val_loss, _val_acc) = self.validate(val_inputs, val_targets, 1e-6);
                 val_loss.push(_val_loss);
                 val_acc.push(_val_acc);
+
+                if _val_loss < best_val_loss - MIN_DELTA {
+                    best_val_loss = _val_loss;
+                    best_layers = Some(self.layers.clone());
+                    epochs_without_improvement = 0;
+                } else {
+                    epochs_without_improvement += 1;
+                }
             }
 
             if let Some(print) = print {
@@ -962,22 +975,17 @@ impl Network {
             // Check if the validation loss has not improved for the last `threshold` epochs.
             // If so, stop training.
             if let Some(threshold) = threshold {
-                if epoch > threshold {
-                    let history: Vec<&f32> =
-                        val_loss.iter().rev().take(threshold as usize).collect();
-                    let mut increasing = true;
-                    for i in 0..threshold as usize - 1 {
-                        if history[i] <= history[i + 1] {
-                            increasing = false;
-                            break;
-                        }
-                    }
-                    if increasing {
-                        println!("Validation loss has increased for the last {} epochs.\nStopping training (at epoch {}).", threshold, epoch);
-                        break;
-                    }
+                if threshold > 0 && epochs_without_improvement >= threshold {
+                    println!(
+                        "Validation loss has not improved for the last {} epochs.\nStopping training (at epoch {}).",
+                        threshold, epoch
+                    );
+                    break;
                 }
             }
+        }
+        if let Some(layers) = best_layers {
+            self.layers = layers;
         }
         for layer in &mut self.layers {
             match layer {
