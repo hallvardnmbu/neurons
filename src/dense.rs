@@ -250,4 +250,37 @@ mod tests {
             assert_eq_data!(bias_gradient.data, tensor::Data::Single(vec![1.0, 1.0]));
         }
     }
+
+    #[test]
+    fn test_softmax_cross_entropy_backward_no_double_jacobian() {
+        use crate::objective::{Function as ObjFunction, Objective};
+
+        let mut dense = Dense::create(
+            tensor::Shape::Single(2),
+            tensor::Shape::Single(2),
+            &Activation::Softmax,
+            true,
+            None,
+        );
+        // Set weights/bias so logits are strongly confident on wrong class 0 ([9.21, 0.0] -> p0 ≈ 0.9999, p1 ≈ 0.0001).
+        dense.weights = tensor::Tensor::double(vec![vec![9.21034, 0.0], vec![0.0, 0.0]]);
+        dense.bias = Some(tensor::Tensor::single(vec![0.0, 0.0]));
+
+        let input = tensor::Tensor::single(vec![1.0, 0.0]);
+        let (pre, post) = dense.forward(&input);
+        let target = tensor::Tensor::single(vec![0.0, 1.0]);
+
+        let ce = ObjFunction::create(Objective::CrossEntropy, None);
+        let (_loss, upstream) = ce.loss(&post, &target);
+
+        let (_input_grad, _weight_grad, bias_grad) = dense.backward(&upstream, &input, &pre);
+        let delta = bias_grad.unwrap().get_flat();
+        let probs = post.get_flat();
+
+        // Logit gradient dL/dz must equal p - y (≈ [1.0, -1.0]), not the double-Softmax-Jacobian ~[-2e-4].
+        for ((&d, &p), &y) in delta.iter().zip(probs.iter()).zip(target.get_flat().iter()) {
+            assert!((d - (p - y)).abs() < 1e-4, "expected {}, got {}", p - y, d);
+        }
+        assert!(delta[1] < -0.99, "true class gradient underflowed/shrunk: {}", delta[1]);
+    }
 }
