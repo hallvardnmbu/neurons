@@ -160,11 +160,27 @@ impl Dense {
             _ => panic!("Invalid gradient shape."),
         };
         let scale = (self.scale)(self.loops);
-        let mut delta = self.activation.backward(output, gradient);
-        match self.activation {
-            activation::Function::Softmax(_) => delta.mul_scalar_inplace(scale),
-            _ => delta.hadamard(gradient, scale),
-        }
+        let delta = match self.activation {
+            activation::Function::Softmax(_) => {
+                let mut delta = self.activation.backward(output, gradient);
+                if scale != 1.0 {
+                    delta.mul_scalar_inplace(scale);
+                }
+                delta
+            }
+            activation::Function::Linear(_) => {
+                let mut delta = gradient.clone();
+                if scale != 1.0 {
+                    delta.mul_scalar_inplace(scale);
+                }
+                delta
+            }
+            _ => {
+                let mut delta = self.activation.backward(output, gradient);
+                delta.hadamard(gradient, scale);
+                delta
+            }
+        };
 
         let weight_gradient = delta.product(input);
 
