@@ -384,21 +384,9 @@ impl Convolution {
         output: &tensor::Tensor,
     ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
         let scale = (self.scale)(self.loops);
-        let delta = match self.activation {
-            activation::Function::Softmax(_) => {
-                let mut delta = self.activation.backward(output, gradient);
-                delta.mul_scalar_inplace(scale);
-                delta.get_triple(&self.outputs)
-            }
-            _ => {
-                let derivative = self
-                    .activation
-                    .backward(output, gradient)
-                    .get_triple(&self.outputs);
-                let gradient = gradient.get_triple(&self.outputs);
-                tensor::hadamard3d(&gradient, &derivative, scale)
-            }
-        };
+        let delta = self
+            .activation
+            .delta_triple(gradient, output, &self.outputs, scale);
 
         // Extracting the kernel dimensions.
         let (kh, kw) = match self.kernels[0].shape {

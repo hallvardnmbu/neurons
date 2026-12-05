@@ -104,6 +104,43 @@ impl Function {
             Function::Linear(act) => act.backward(input),
         }
     }
+
+    /// Computes the scaled local gradient `delta` as a 3D `Vec` for convolutional and deconvolutional layers.
+    pub(crate) fn delta_triple(
+        &self,
+        gradient: &tensor::Tensor,
+        output: &tensor::Tensor,
+        outputs: &tensor::Shape,
+        scale: f32,
+    ) -> Vec<Vec<Vec<f32>>> {
+        match self {
+            Function::Softmax(_) => {
+                let mut delta = self.backward(output, gradient);
+                if scale != 1.0 {
+                    delta.mul_scalar_inplace(scale);
+                }
+                delta.get_triple(outputs)
+            }
+            Function::Linear(_) => {
+                let mut delta = gradient.get_triple(outputs);
+                if scale != 1.0 {
+                    for channel in &mut delta {
+                        for row in channel {
+                            for v in row {
+                                *v *= scale;
+                            }
+                        }
+                    }
+                }
+                delta
+            }
+            _ => {
+                let derivative = self.backward(output, gradient).get_triple(outputs);
+                let gradient = gradient.get_triple(outputs);
+                tensor::hadamard3d(&gradient, &derivative, scale)
+            }
+        }
+    }
 }
 
 /// Rectified Linear Unit (ReLU) activation function.
@@ -443,52 +480,59 @@ impl Sigmoid {
     }
 }
 
+/// Returns a borrowed slice for `Data::Single`, or flattens `Data::Triple` into an owned `Vec`.
+fn flat_slice(tensor: &tensor::Tensor) -> std::borrow::Cow<'_, [f32]> {
+    match &tensor.data {
+        tensor::Data::Single(data) => std::borrow::Cow::Borrowed(data.as_slice()),
+        tensor::Data::Triple(_) => std::borrow::Cow::Owned(tensor.get_flat()),
+        _ => unimplemented!("Flatten not implemented for gradients"),
+    }
+}
+
+/// Computes numerically stable softmax probabilities over a flat slice.
+fn softmax_slice(x: &[f32]) -> Vec<f32> {
+    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut probs = Vec::with_capacity(x.len());
+    let mut sum = 0.0f32;
+
+    for &v in x {
+        let exp = (v - max).exp();
+        sum += exp;
+        probs.push(exp);
+    }
+
+    for p in &mut probs {
+        *p /= sum;
+    }
+
+    probs
+}
+
 /// Softmax activation function.
 #[derive(Clone)]
 pub struct Softmax {}
 
 impl Softmax {
     pub fn forward(&self, input: &tensor::Tensor) -> tensor::Tensor {
-        let x = input.get_flat();
-        let length = x.len();
-
-        // Find max for numerical stability
-        let max = x.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-
-        // Preallocate vector for exponents
-        let mut exps = Vec::with_capacity(length);
-        let mut sum = 0.0;
-
-        // Compute exponentials and sum in one pass
-        for &v in x.iter() {
-            let exp = (v - max).exp();
-            sum += exp;
-            exps.push(exp);
-        }
-
-        // Compute final probabilities
-        let y: Vec<f32> = exps.iter().map(|&v| v / sum).collect();
-
-        tensor::Tensor::single(y).reshape(input.shape.clone())
+        let probs = softmax_slice(&flat_slice(input));
+        tensor::Tensor::single(probs).reshape(input.shape.clone())
     }
 
     pub fn backward(&self, logits: &tensor::Tensor, upstream: &tensor::Tensor) -> tensor::Tensor {
-        let probability = self.forward(logits).get_flat();
-        let gradients = upstream.get_flat();
+        let mut probs = softmax_slice(&flat_slice(logits));
+        let gradients = flat_slice(upstream);
 
-        let scalar: f32 = probability
+        let scalar: f32 = probs
             .iter()
             .zip(gradients.iter())
             .map(|(pi, gi)| pi * gi)
             .sum();
 
-        let derivative: Vec<f32> = probability
-            .iter()
-            .zip(gradients.iter())
-            .map(|(pi, gi)| pi * (gi - scalar))
-            .collect();
+        for (pi, &gi) in probs.iter_mut().zip(gradients.iter()) {
+            *pi *= gi - scalar;
+        }
 
-        tensor::Tensor::single(derivative).reshape(logits.shape.clone())
+        tensor::Tensor::single(probs).reshape(logits.shape.clone())
     }
 }
 
@@ -565,7 +609,10 @@ impl Tanh {
             tensor::Data::Single(data) => {
                 let length = data.len();
                 let mut result = Vec::with_capacity(length);
-                result.extend(data.iter().map(|&v| 1.0 / v.cosh().powi(2)));
+                result.extend(data.iter().map(|&v| {
+                    let c = v.cosh();
+                    1.0 / (c * c)
+                }));
 
                 tensor::Tensor {
                     data: tensor::Data::Single(result),
@@ -582,7 +629,10 @@ impl Tanh {
                     let mut channel_result = Vec::with_capacity(height);
                     channel_result.extend(channel.iter().map(|row| {
                         let mut row_result = Vec::with_capacity(width);
-                        row_result.extend(row.iter().map(|&v| 1.0 / v.cosh().powi(2)));
+                        row_result.extend(row.iter().map(|&v| {
+                            let c = v.cosh();
+                            1.0 / (c * c)
+                        }));
                         row_result
                     }));
                     channel_result
