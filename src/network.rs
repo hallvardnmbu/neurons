@@ -2,7 +2,7 @@
 
 use crate::{
     activation, assert_eq_shape, convolution, deconvolution, dense, feedback, maxpool, objective,
-    optimizer, tensor,
+    optimizer, random, tensor,
 };
 
 use rayon::prelude::*;
@@ -862,14 +862,23 @@ impl Network {
         let mut best_layers: Option<Vec<Layer>> = None;
         let mut epochs_without_improvement: i32 = 0;
 
-        // Split the input data into batches.
-        let batches: Vec<(&[&tensor::Tensor], &[&tensor::Tensor])> = inputs
-            .par_chunks(batch)
-            .zip(targets.par_chunks(batch))
-            .collect();
+        let mut generator = random::Generator::seeded();
+        let mut indices: Vec<usize> = (0..inputs.len()).collect();
 
         let mut step: i32 = 0;
         for epoch in 1..epochs + 1 {
+            generator.shuffle(&mut indices);
+            let shuffled_inputs: Vec<&tensor::Tensor> =
+                indices.iter().map(|&i| inputs[i]).collect();
+            let shuffled_targets: Vec<&tensor::Tensor> =
+                indices.iter().map(|&i| targets[i]).collect();
+
+            // Split the input data into batches.
+            let batches: Vec<(&[&tensor::Tensor], &[&tensor::Tensor])> = shuffled_inputs
+                .par_chunks(batch)
+                .zip(shuffled_targets.par_chunks(batch))
+                .collect();
+
             let mut loss_epoch = 0.0;
             for batch in batches.iter() {
                 step += 1;
