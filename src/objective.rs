@@ -499,7 +499,7 @@ impl CrossEntropy {
     /// # Function
     ///
     /// * `loss = -sum(actual * log(predicted))`
-    /// * `gradient = predicted - actual`
+    /// * `gradient = -actual / predicted`
     ///
     /// # Arguments
     ///
@@ -548,7 +548,7 @@ impl CrossEntropy {
                 let gradients: Vec<f32> = trg
                     .iter()
                     .zip(prd.iter())
-                    .map(|(actual, predicted)| predicted - actual)
+                    .map(|(actual, predicted)| -actual / predicted.clamp(eps, 1.0 - eps))
                     .collect::<Vec<f32>>();
                 tensor::Tensor::single(gradients)
             }
@@ -800,10 +800,19 @@ mod tests {
         let (loss, gradient) = ce.loss(&prediction, &target);
 
         assert!((loss - 2.120263536200091).abs() < 1e-6);
-        assert_eq!(
-            gradient.get_flat().as_slice(),
-            vec![0.1, 0.2, -0.7, -0.6].as_slice()
-        );
+        let expected_gradient = vec![0.0, 0.0, -1.0 / 0.3, -1.0 / 0.4];
+        for (a, b) in gradient.get_flat().iter().zip(expected_gradient.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // Verify Data::Single and Data::Triple produce identical gradients.
+        let pred_triple = prediction.reshape(crate::tensor::Shape::Triple(1, 2, 2));
+        let targ_triple = target.reshape(crate::tensor::Shape::Triple(1, 2, 2));
+        let (loss_triple, grad_triple) = ce.loss(&pred_triple, &targ_triple);
+        assert!((loss - loss_triple).abs() < 1e-6);
+        for (a, b) in gradient.get_flat().iter().zip(grad_triple.get_flat().iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
     }
 
     #[test]
