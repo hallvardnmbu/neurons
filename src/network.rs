@@ -883,63 +883,76 @@ impl Network {
             for batch in batches.iter() {
                 step += 1;
 
-                // Parallel iteration over the batch.
-                // I.e., parallell forward and backward pass for each sample in the batch.
-                let results: Vec<_> = batch
-                    .into_par_iter()
-                    .map(|(input, target)| {
-                        let (preactivated, activated, maxpools, feedbacks) = self.forward(input);
-                        let (loss, gradient) =
-                            self.objective.loss(&activated.last().unwrap(), target);
+                // Parallel forward/backward pass and gradient reduction over the batch.
+                type GradAcc = (Vec<tensor::Tensor>, Vec<Option<tensor::Tensor>>, f32, usize);
 
-                        let (wg, bg) = self.backward(
-                            gradient,
-                            &preactivated,
-                            &activated,
-                            &maxpools,
-                            feedbacks,
-                        );
-
-                        (wg, bg, loss)
-                    })
-                    .collect();
-
-                let mut weight_gradients: Vec<tensor::Tensor> = Vec::new();
-                let mut bias_gradients: Vec<Option<tensor::Tensor>> = Vec::new();
-                let mut losses: Vec<f32> = Vec::new();
-
-                // Collect the results from the parallel iteration, and sum the gradients and loss.
-                for (wg, wb, loss) in results {
-                    if loss.is_nan() {
-                        panic!("Loss is NaN. Aborting.");
+                /// Merges two per-worker `(weight_gradients, bias_gradients, loss_sum, count)` accumulators.
+                fn merge_gradients(acc: GradAcc, other: GradAcc) -> GradAcc {
+                    if acc.3 == 0 {
+                        return other;
                     }
-                    losses.push(loss);
+                    if other.3 == 0 {
+                        return acc;
+                    }
 
-                    if weight_gradients.is_empty() {
-                        weight_gradients = wg;
-                        bias_gradients = wb;
-                    } else {
-                        for (gradient, new) in weight_gradients.iter_mut().zip(wg.iter()) {
-                            gradient.add_inplace(new)
-                        }
+                    let (mut weight_gradients, mut bias_gradients, loss_sum, count) = acc;
+                    let (wg, bg, other_loss, other_count) = other;
 
-                        for (gradient, new) in bias_gradients.iter_mut().zip(wb.iter()) {
-                            match gradient {
-                                Some(gradient) => match new {
-                                    Some(new) => gradient.add_inplace(new),
-                                    None => panic!("Expected Some, got None."),
-                                },
-                                None => match new {
-                                    Some(_) => panic!("Expected None, got Some."),
-                                    None => (),
-                                },
-                            }
+                    for (gradient, new) in weight_gradients.iter_mut().zip(wg.iter()) {
+                        gradient.add_inplace(new);
+                    }
+
+                    for (gradient, new) in bias_gradients.iter_mut().zip(bg.iter()) {
+                        match gradient {
+                            Some(gradient) => match new {
+                                Some(new) => gradient.add_inplace(new),
+                                None => panic!("Expected Some, got None."),
+                            },
+                            None => match new {
+                                Some(_) => panic!("Expected None, got Some."),
+                                None => (),
+                            },
                         }
                     }
+
+                    (
+                        weight_gradients,
+                        bias_gradients,
+                        loss_sum + other_loss,
+                        count + other_count,
+                    )
                 }
-                let batch_size = losses.len() as f32;
 
-                loss_epoch += losses.iter().sum::<f32>() / batch_size;
+                let (mut weight_gradients, mut bias_gradients, loss_sum, count) = batch
+                    .into_par_iter()
+                    .fold(
+                        || (Vec::new(), Vec::new(), 0.0_f32, 0_usize),
+                        |acc, (input, target)| {
+                            let (preactivated, activated, maxpools, feedbacks) =
+                                self.forward(input);
+                            let (loss, gradient) =
+                                self.objective.loss(&activated.last().unwrap(), target);
+
+                            if loss.is_nan() {
+                                panic!("Loss is NaN. Aborting.");
+                            }
+
+                            let (wg, bg) = self.backward(
+                                gradient,
+                                &preactivated,
+                                &activated,
+                                &maxpools,
+                                feedbacks,
+                            );
+
+                            merge_gradients(acc, (wg, bg, loss, 1))
+                        },
+                    )
+                    .reduce(|| (Vec::new(), Vec::new(), 0.0_f32, 0_usize), merge_gradients);
+
+                let batch_size = count as f32;
+
+                loss_epoch += loss_sum / batch_size;
 
                 for wg in weight_gradients.iter_mut() {
                     wg.div_scalar_inplace(batch_size);
