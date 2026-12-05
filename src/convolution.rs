@@ -2,6 +2,7 @@
 
 use crate::{activation, tensor};
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// A convolutional layer.
@@ -296,6 +297,39 @@ impl Convolution {
         y
     }
 
+    /// Extracts the 3D input data and applies `self.padding` only when non-zero,
+    /// returning the (possibly padded) tensor along with the unpadded `(ih, iw)` dimensions.
+    fn prepare_padded_input<'a>(
+        &self,
+        input: &'a tensor::Tensor,
+    ) -> (Cow<'a, Vec<Vec<Vec<f32>>>>, usize, usize) {
+        let (unpadded, ih, iw): (Cow<'a, Vec<Vec<Vec<f32>>>>, usize, usize) = match &input.data {
+            tensor::Data::Single(vector) => {
+                let (h, w) = match &self.inputs {
+                    tensor::Shape::Triple(_, h, w) => (*h, *w),
+                    _ => panic!("Convolutional layers should have `tensor::Shape::Triple` input."),
+                };
+                let reshaped: Vec<Vec<Vec<f32>>> = vector
+                    .chunks_exact(h * w)
+                    .map(|channel| channel.chunks_exact(w).map(|row| row.to_vec()).collect())
+                    .collect();
+                (Cow::Owned(reshaped), h, w)
+            }
+            tensor::Data::Triple(tensor) => {
+                (Cow::Borrowed(tensor), tensor[0].len(), tensor[0][0].len())
+            }
+            _ => panic!("Unexpected input data type."),
+        };
+
+        if self.padding == (0, 0) {
+            (unpadded, ih, iw)
+        } else {
+            let ph = ih + 2 * self.padding.0;
+            let pw = iw + 2 * self.padding.1;
+            (Cow::Owned(tensor::pad3d(&unpadded, (ph, pw))), ih, iw)
+        }
+    }
+
     /// Applies the forward pass (convolution) to the input `tensor::Tensor`.
     /// Assumes `x` to match `self.inputs`, and for performance reasons does not check.
     ///
@@ -307,30 +341,8 @@ impl Convolution {
     ///
     /// The pre- and post-activation `tensor::Tensor`s of the convolved input wrt. the kernels.
     pub fn forward(&self, x: &tensor::Tensor) -> (tensor::Tensor, tensor::Tensor) {
-        // Extracting the data from the input `tensor::Tensor`.
-        let (mut x, ih, iw) = match &x.data {
-            tensor::Data::Single(vector) => {
-                let (h, w) = match &self.inputs {
-                    tensor::Shape::Triple(_, h, w) => (*h, *w),
-                    _ => panic!("Convolutional layers should have `tensor::Shape::Triple` input."),
-                };
-                (
-                    vector
-                        .chunks_exact(h * w)
-                        .map(|channel| channel.chunks_exact(w).map(|row| row.to_vec()).collect())
-                        .collect(),
-                    h,
-                    w,
-                )
-            }
-            tensor::Data::Triple(tensor) => (tensor.clone(), tensor[0].len(), tensor[0][0].len()),
-            _ => panic!("Unexpected input data type."),
-        };
-
-        // Padding the input wrt. `self.padding`.
-        let ph = ih + 2 * self.padding.0;
-        let pw = iw + 2 * self.padding.1;
-        x = tensor::pad3d(&x, (ph, pw));
+        // Extracting and padding the input `tensor::Tensor`.
+        let (x, _, _) = self.prepare_padded_input(x);
 
         // Extracting the weights from the kernels.
         let kernels: Vec<&Vec<Vec<Vec<f32>>>> = self
@@ -394,14 +406,8 @@ impl Convolution {
             _ => panic!("Expected individual kernels to be three-dimensional."),
         };
 
-        // Extracting the input and its dimensions.
-        let input = input.get_triple(&self.inputs);
-        let (ih, iw) = (input[0].len(), input[0][0].len());
-
-        // Pad the input vector identically to `forward` before computing the kernel gradient.
-        let ph = ih + 2 * self.padding.0;
-        let pw = iw + 2 * self.padding.1;
-        let input = tensor::pad3d(&input, (ph, pw));
+        // Extracting and padding the input identically to `forward` before computing the kernel gradient.
+        let (input, ih, iw) = self.prepare_padded_input(input);
 
         // dL/dF = Conv(X, dL/dY)
         let kgradient = self.convolve_gradients(&input, &delta, &(kh, kw));
