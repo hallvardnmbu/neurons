@@ -10,9 +10,6 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-// Number of chunks for parallel processing of validation and batched prediction.
-const _CHUNKS: usize = 64;
-
 /// Layer types of the network.
 #[derive(Clone)]
 pub enum Layer {
@@ -66,6 +63,17 @@ impl Layer {
             Layer::Deconvolution(layer) => &layer.outputs,
             Layer::Feedback(layer) => &layer.outputs,
             Layer::Maxpool(layer) => &layer.outputs,
+        }
+    }
+
+    /// Computes only the post-activation output of the layer for inference.
+    fn forward_post(&self, x: &tensor::Tensor) -> tensor::Tensor {
+        match self {
+            Layer::Dense(layer) => layer.forward(x).1,
+            Layer::Convolution(layer) => layer.forward(x).1,
+            Layer::Deconvolution(layer) => layer.forward(x).1,
+            Layer::Maxpool(layer) => layer.forward(x).1,
+            Layer::Feedback(block) => block.forward(x).1,
         }
     }
 }
@@ -1022,6 +1030,107 @@ impl Network {
         (train_loss, val_loss, val_acc)
     }
 
+    fn accumulate(
+        mode: &feedback::Accumulation,
+        target: &mut tensor::Tensor,
+        others: &[&tensor::Tensor],
+    ) {
+        match mode {
+            feedback::Accumulation::Add => others.iter().for_each(|t| target.add_inplace(t)),
+            feedback::Accumulation::Subtract => others.iter().for_each(|t| target.sub_inplace(t)),
+            feedback::Accumulation::Multiply => others.iter().for_each(|t| target.mul_inplace(t)),
+            feedback::Accumulation::Overwrite => {
+                if let Some(&last) = others.last() {
+                    *target = last.clone();
+                }
+            }
+            feedback::Accumulation::Mean => target.mean_inplace(&others.to_vec()),
+            #[allow(unreachable_patterns)]
+            _ => unimplemented!("Accumulation method not implemented."),
+        }
+    }
+
+    /// Compute the inference forward pass of the network, retaining only activations
+    /// needed by skip or loopback connections.
+    pub fn forward_infer(&self, input: &tensor::Tensor) -> tensor::Tensor {
+        let Some((first, rest)) = self.layers.split_first() else {
+            return input.clone();
+        };
+        if self.connect.is_empty() && self.loopbacks.is_empty() {
+            return rest
+                .iter()
+                .fold(first.forward_post(input), |x, l| l.forward_post(&x));
+        }
+
+        let needs_save = |idx: usize| {
+            self.connect.values().any(|&v| v == idx)
+                || self
+                    .loopbacks
+                    .values()
+                    .any(|&(into, _, inskips)| inskips && into == idx)
+        };
+
+        let mut saved: HashMap<usize, tensor::Tensor> = HashMap::new();
+        if needs_save(0) {
+            saved.insert(0, input.clone());
+        }
+
+        let mut x = tensor::Tensor::single(vec![]);
+        for (i, layer) in self.layers.iter().enumerate() {
+            x = if i == 0 {
+                layer.forward_post(input)
+            } else {
+                if let Some(&from_idx) = self.connect.get(&i) {
+                    x = self.combine_skip(&x, &saved[&from_idx]);
+                }
+                layer.forward_post(&x)
+            };
+
+            if let Some(&(into, iterations, inskips)) = self.loopbacks.get(&i) {
+                let mut fposts: Vec<Vec<tensor::Tensor>> = Vec::with_capacity(iterations);
+                let mut cur = x.clone();
+                for _ in 0..iterations {
+                    let inputs = self.layers[into].inputs();
+                    if inputs != self.layers[i].outputs() {
+                        cur = cur.reshape(inputs.clone());
+                    }
+                    if inskips {
+                        cur.add_inplace(&saved[&into]);
+                    }
+                    fposts.push(
+                        (into..=i)
+                            .filter_map(|j| {
+                                cur = self.layers[j].forward_post(&cur);
+                                (j == i || saved.contains_key(&(j + 1))).then(|| cur.clone())
+                            })
+                            .collect(),
+                    );
+                }
+
+                let mut slot = 0;
+                for j in into..=i {
+                    if j == i || saved.contains_key(&(j + 1)) {
+                        let iters: Vec<&tensor::Tensor> =
+                            fposts.iter().map(|it| &it[slot]).collect();
+                        let target = if j == i {
+                            &mut x
+                        } else {
+                            saved.get_mut(&(j + 1)).unwrap()
+                        };
+                        Self::accumulate(&self.loopaccumulation, target, &iters);
+                        slot += 1;
+                    }
+                }
+            }
+
+            if needs_save(i + 1) {
+                saved.insert(i + 1, x.clone());
+            }
+        }
+
+        x
+    }
+
     /// Compute the forward pass of the network for the given input, including all intermediate
     /// pre- and post-activation values.
     ///
@@ -1043,27 +1152,7 @@ impl Network {
         if _x.shape != x.shape {
             _x = _x.reshape(x.shape.clone());
         }
-
-        match self.skipaccumulation {
-            feedback::Accumulation::Add => {
-                x.add_inplace(&_x);
-            }
-            feedback::Accumulation::Subtract => {
-                x.sub_inplace(&_x);
-            }
-            feedback::Accumulation::Multiply => {
-                x.mul_inplace(&_x);
-            }
-            feedback::Accumulation::Overwrite => {
-                x = _x;
-            }
-            feedback::Accumulation::Mean => {
-                x.mean_inplace(&vec![&_x]);
-            }
-            #[allow(unreachable_patterns)]
-            _ => unimplemented!("Accumulation method not implemented."),
-        }
-
+        Self::accumulate(&self.skipaccumulation, &mut x, &[&_x]);
         x
     }
 
@@ -1547,71 +1636,56 @@ impl Network {
             }
         }
 
-        let results: Vec<_> = inputs
-            .par_chunks(_CHUNKS)
-            .zip(targets.par_chunks(_CHUNKS))
-            .flat_map(|(inputs, targets)| {
-                inputs
-                    .iter()
-                    .zip(targets.iter())
-                    .map(|(input, target)| {
-                        let prediction = self.predict(input);
-                        let (loss, _) = self.objective.loss(&prediction, target);
+        let (loss_sum, acc_sum): (f32, f32) = inputs
+            .par_iter()
+            .zip(targets.par_iter())
+            .map(|(input, target)| {
+                let prediction = self.forward_infer(input);
+                let (loss, _) = self.objective.loss(&prediction, target);
 
-                        let acc = match self.layers.last().unwrap() {
-                            Layer::Dense(layer) => match layer.activation {
-                                activation::Function::Softmax(_) => {
-                                    if target.argmax() == prediction.argmax() {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    }
-                                }
-                                _ => {
-                                    let target = target.get_flat();
-                                    let prediction = prediction.get_flat();
+                let acc = match self.layers.last().unwrap() {
+                    Layer::Dense(layer) => match layer.activation {
+                        activation::Function::Softmax(_) => {
+                            if target.argmax() == prediction.argmax() {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => match (&target.data, &prediction.data) {
+                            (tensor::Data::Single(t), tensor::Data::Single(p)) => {
+                                t.iter()
+                                    .zip(p.iter())
+                                    .filter(|(&t, &p)| (t - p).abs() < tol)
+                                    .count() as f32
+                                    / t.len() as f32
+                            }
+                            _ => {
+                                let t = target.get_flat();
+                                let p = prediction.get_flat();
+                                t.iter()
+                                    .zip(p.iter())
+                                    .filter(|(&t, &p)| (t - p).abs() < tol)
+                                    .count() as f32
+                                    / t.len() as f32
+                            }
+                        },
+                    },
+                    Layer::Convolution(_) => {
+                        unimplemented!("Image output (target) not supported.")
+                    }
+                    Layer::Deconvolution(_) => {
+                        unimplemented!("Image output (target) not supported.")
+                    }
+                    Layer::Maxpool(_) => {
+                        unimplemented!("Image output (target) not supported.")
+                    }
+                    _ => unimplemented!("Feedback blocks not yet implemented."),
+                };
 
-                                    if target.len() == 1 {
-                                        if (prediction[0] - target[0]).abs() < tol {
-                                            1.0
-                                        } else {
-                                            0.0
-                                        }
-                                    } else {
-                                        target
-                                            .iter()
-                                            .zip(prediction.iter())
-                                            .map(
-                                                |(t, p)| {
-                                                    if (t - p).abs() < tol {
-                                                        1.0
-                                                    } else {
-                                                        0.0
-                                                    }
-                                                },
-                                            )
-                                            .sum::<f32>()
-                                            / target.len() as f32
-                                    }
-                                }
-                            },
-                            Layer::Convolution(_) => {
-                                unimplemented!("Image output (target) not supported.")
-                            }
-                            Layer::Deconvolution(_) => {
-                                unimplemented!("Image output (target) not supported.")
-                            }
-                            Layer::Maxpool(_) => {
-                                unimplemented!("Image output (target) not supported.")
-                            }
-                            _ => unimplemented!("Feedback blocks not yet implemented."),
-                        };
-
-                        (loss, acc)
-                    })
-                    .collect::<Vec<_>>()
+                (loss, acc)
             })
-            .collect();
+            .reduce(|| (0.0, 0.0), |(l1, a1), (l2, a2)| (l1 + l2, a1 + a2));
 
         if training {
             for layer in &mut self.layers {
@@ -1625,12 +1699,8 @@ impl Network {
             }
         }
 
-        let (loss, acc): (Vec<_>, Vec<_>) = results.into_iter().unzip();
-
-        (
-            loss.iter().sum::<f32>() / loss.len() as f32,
-            acc.iter().sum::<f32>() / acc.len() as f32,
-        )
+        let n = inputs.len() as f32;
+        (loss_sum / n, acc_sum / n)
     }
 
     /// Predict the output of the network for the given input.
@@ -1646,8 +1716,7 @@ impl Network {
     ///
     /// The output of the network for the given input.
     pub fn predict(&self, input: &tensor::Tensor) -> tensor::Tensor {
-        let (_, outputs, _, _) = self.forward(input);
-        outputs.last().unwrap().clone()
+        self.forward_infer(input)
     }
 
     /// Predict the output of the network for the given two-dimensional inputs.
@@ -1660,15 +1729,7 @@ impl Network {
     ///
     /// The output of the network for each of the given inputs.
     pub fn predict_batch(&self, inputs: &Vec<&tensor::Tensor>) -> Vec<tensor::Tensor> {
-        inputs
-            .par_chunks(_CHUNKS)
-            .flat_map(|batch| {
-                batch
-                    .iter()
-                    .map(|input| self.predict(input))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
+        inputs.par_iter().map(|input| self.predict(input)).collect()
     }
 }
 
@@ -2599,5 +2660,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build_infer_test_network() -> Network {
+        let mut network = Network::new(tensor::Shape::Single(2));
+        network.dense(2, activation::Activation::ReLU, true, None);
+        network.dense(2, activation::Activation::Tanh, true, None);
+        network.dense(2, activation::Activation::Sigmoid, true, None);
+        network.dense(2, activation::Activation::Linear, true, None);
+        network.set_objective(objective::Objective::MSE, None);
+        network
+    }
+
+    #[test]
+    fn test_forward_infer_matches_forward() {
+        let input = tensor::Tensor::single(vec![1.2, -0.8]);
+
+        // Sequential
+        let seq = build_infer_test_network();
+        let expected = seq.forward(&input).1.last().unwrap().clone();
+        assert_eq!(seq.forward_infer(&input), expected);
+
+        // Skip connections (including from layer 0 input)
+        let mut skip = build_infer_test_network();
+        skip.connect(0, 2);
+        skip.connect(1, 3);
+        let expected = skip.forward(&input).1.last().unwrap().clone();
+        assert_eq!(skip.forward_infer(&input), expected);
+
+        // Loopbacks across all accumulation modes, with and without inskips, plus skip from inside loop
+        let modes = [
+            feedback::Accumulation::Add,
+            feedback::Accumulation::Subtract,
+            feedback::Accumulation::Multiply,
+            feedback::Accumulation::Overwrite,
+            feedback::Accumulation::Mean,
+        ];
+        for mode in modes {
+            for inskips in [false, true] {
+                let mut net = build_infer_test_network();
+                net.set_accumulation(feedback::Accumulation::Add, mode.clone());
+                net.loopback(2, 1, 2, Arc::new(|x| x), inskips);
+                net.connect(2, 3);
+                let expected = net.forward(&input).1.last().unwrap().clone();
+                assert_eq!(
+                    net.forward_infer(&input),
+                    expected,
+                    "mode={mode}, inskips={inskips}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_validate_and_predict_batch() {
+        let mut net = build_infer_test_network();
+        let x1 = tensor::Tensor::single(vec![0.5, -0.3]);
+        let x2 = tensor::Tensor::single(vec![-0.4, 0.9]);
+        let y1 = net.predict(&x1);
+        let y2 = tensor::Tensor::single(vec![0.0, 0.0]);
+
+        let preds = net.predict_batch(&vec![&x1, &x2]);
+        assert_eq!(preds.len(), 2);
+        assert_eq!(preds[0], y1);
+        assert_eq!(preds[1], net.predict(&x2));
+
+        let (loss, acc) = net.validate(&[&x1, &x2], &[&y1, &y2], 1e-6);
+        assert!(loss.is_finite() && loss >= 0.0);
+        assert!((0.0..=1.0).contains(&acc));
     }
 }
