@@ -446,6 +446,13 @@ impl Adam {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
+
+        let one_minus_beta1 = 1.0 - self.beta1;
+        let one_minus_beta2 = 1.0 - self.beta2;
+
+        let inv_bc1 = 1.0 / (1.0 - self.beta1.powi(stepnr));
+        let inv_bc2 = 1.0 / (1.0 - self.beta2.powi(stepnr));
+
         match (
             &mut values.data,
             &mut gradients.data,
@@ -461,11 +468,12 @@ impl Adam {
                 if let Some(decay) = self.decay {
                     gradients[i] += decay * weights[i];
                 }
-                momentum[i] = momentum[i] * self.beta1 + gradients[i] * (1.0 - self.beta1);
+                let gradient = gradients[i];
+                momentum[i] = momentum[i] * self.beta1 + gradient * one_minus_beta1;
                 velocity[i] =
-                    velocity[i] * self.beta2 + gradients[i].powf(2.0) * (1.0 - self.beta2);
-                let m = momentum[i] / (1.0 - self.beta1.powi(stepnr));
-                let v = velocity[i] / (1.0 - self.beta2.powi(stepnr));
+                    velocity[i] * self.beta2 + gradient * gradient * one_minus_beta2;
+                let m = momentum[i] * inv_bc1;
+                let v = velocity[i] * inv_bc2;
                 weights[i] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
             }),
             (
@@ -478,12 +486,13 @@ impl Adam {
                     if let Some(decay) = self.decay {
                         gradients[i][j] += decay * weights[i][j];
                     }
+                    let gradient = gradients[i][j];
                     momentum[i][j] =
-                        momentum[i][j] * self.beta1 + gradients[i][j] * (1.0 - self.beta1);
+                        momentum[i][j] * self.beta1 + gradient * one_minus_beta1;
                     velocity[i][j] = velocity[i][j] * self.beta2
-                        + gradients[i][j].powf(2.0) * (1.0 - self.beta2);
-                    let m = momentum[i][j] / (1.0 - self.beta1.powi(stepnr));
-                    let v = velocity[i][j] / (1.0 - self.beta2.powi(stepnr));
+                        + gradient * gradient * one_minus_beta2;
+                    let m = momentum[i][j] * inv_bc1;
+                    let v = velocity[i][j] * inv_bc2;
                     weights[i][j] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
                 }
             }),
@@ -498,12 +507,13 @@ impl Adam {
                         if let Some(decay) = self.decay {
                             gradients[i][j][k] += decay * weights[i][j][k];
                         }
+                        let gradient = gradients[i][j][k];
                         momentum[i][j][k] = momentum[i][j][k] * self.beta1
-                            + gradients[i][j][k] * (1.0 - self.beta1);
+                            + gradient * one_minus_beta1;
                         velocity[i][j][k] = velocity[i][j][k] * self.beta2
-                            + gradients[i][j][k].powf(2.0) * (1.0 - self.beta2);
-                        let m = momentum[i][j][k] / (1.0 - self.beta1.powi(stepnr));
-                        let v = velocity[i][j][k] / (1.0 - self.beta2.powi(stepnr));
+                            + gradient * gradient * one_minus_beta2;
+                        let m = momentum[i][j][k] * inv_bc1;
+                        let v = velocity[i][j][k] * inv_bc2;
                         weights[i][j][k] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
                     }
                 }
@@ -592,6 +602,14 @@ impl AdamW {
         values: &mut tensor::Tensor,
         gradients: &mut tensor::Tensor,
     ) {
+        let lr_decay = self.learning_rate * self.decay;
+
+        let one_minus_beta1 = 1.0 - self.beta1;
+        let one_minus_beta2 = 1.0 - self.beta2;
+
+        let inv_bc1 = 1.0 / (1.0 - self.beta1.powi(stepnr));
+        let inv_bc2 = 1.0 / (1.0 - self.beta2.powi(stepnr));
+
         match (
             &mut values.data,
             &mut gradients.data,
@@ -604,12 +622,13 @@ impl AdamW {
                 tensor::Data::Single(momentum),
                 tensor::Data::Single(velocity),
             ) => (0..weights.len()).for_each(|i| {
-                weights[i] -= self.learning_rate * self.decay * weights[i];
-                momentum[i] = momentum[i] * self.beta1 + gradients[i] * (1.0 - self.beta1);
+                weights[i] -= lr_decay * weights[i];
+                let gradient = gradients[i];
+                momentum[i] = momentum[i] * self.beta1 + gradient * one_minus_beta1;
                 velocity[i] =
-                    velocity[i] * self.beta2 + gradients[i].powf(2.0) * (1.0 - self.beta2);
-                let m = momentum[i] / (1.0 - self.beta1.powi(stepnr));
-                let v = velocity[i] / (1.0 - self.beta2.powi(stepnr));
+                    velocity[i] * self.beta2 + gradient * gradient * one_minus_beta2;
+                let m = momentum[i] * inv_bc1;
+                let v = velocity[i] * inv_bc2;
                 weights[i] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
             }),
             (
@@ -619,13 +638,14 @@ impl AdamW {
                 tensor::Data::Double(velocity),
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
-                    weights[i][j] -= self.learning_rate * self.decay * weights[i][j];
+                    weights[i][j] -= lr_decay * weights[i][j];
+                    let gradient = gradients[i][j];
                     momentum[i][j] =
-                        momentum[i][j] * self.beta1 + gradients[i][j] * (1.0 - self.beta1);
+                        momentum[i][j] * self.beta1 + gradient * one_minus_beta1;
                     velocity[i][j] = velocity[i][j] * self.beta2
-                        + gradients[i][j].powf(2.0) * (1.0 - self.beta2);
-                    let m = momentum[i][j] / (1.0 - self.beta1.powi(stepnr));
-                    let v = velocity[i][j] / (1.0 - self.beta2.powi(stepnr));
+                        + gradient * gradient * one_minus_beta2;
+                    let m = momentum[i][j] * inv_bc1;
+                    let v = velocity[i][j] * inv_bc2;
                     weights[i][j] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
                 }
             }),
@@ -637,13 +657,14 @@ impl AdamW {
             ) => (0..weights.len()).for_each(|i| {
                 for j in 0..weights[i].len() {
                     for k in 0..weights[i][j].len() {
-                        weights[i][j][k] -= self.learning_rate * self.decay * weights[i][j][k];
+                        weights[i][j][k] -= lr_decay * weights[i][j][k];
+                        let gradient = gradients[i][j][k];
                         momentum[i][j][k] = momentum[i][j][k] * self.beta1
-                            + gradients[i][j][k] * (1.0 - self.beta1);
+                            + gradient * one_minus_beta1;
                         velocity[i][j][k] = velocity[i][j][k] * self.beta2
-                            + gradients[i][j][k].powf(2.0) * (1.0 - self.beta2);
-                        let m = momentum[i][j][k] / (1.0 - self.beta1.powi(stepnr));
-                        let v = velocity[i][j][k] / (1.0 - self.beta2.powi(stepnr));
+                            + gradient * gradient * one_minus_beta2;
+                        let m = momentum[i][j][k] * inv_bc1;
+                        let v = velocity[i][j][k] * inv_bc2;
                         weights[i][j][k] -= self.learning_rate * m / (v.sqrt() + self.epsilon);
                     }
                 }
