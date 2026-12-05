@@ -3,7 +3,6 @@
 use crate::{activation, tensor};
 
 use std::borrow::Cow;
-use std::sync::Arc;
 
 /// A convolutional layer.
 ///
@@ -27,7 +26,7 @@ pub struct Convolution {
     pub(crate) outputs: tensor::Shape,
 
     pub(crate) loops: f32,
-    pub(crate) scale: tensor::Scale,
+    pub(crate) scale_factor: f32,
 
     pub(crate) kernels: Vec<tensor::Tensor>,
     stride: (usize, usize),
@@ -62,7 +61,7 @@ impl std::fmt::Display for Convolution {
                 f,
                 "\t\t\tloops: {} (scaling factor: {})\n",
                 self.loops,
-                (self.scale)(self.loops)
+                self.scale_factor
             )?;
         }
         write!(f, "\t\t)")?;
@@ -177,7 +176,7 @@ impl Convolution {
             training: false,
             flatten: false,
             loops: 1.0,
-            scale: Arc::new(|x| 1.0 / x),
+            scale_factor: 1.0,
         }
     }
 
@@ -395,7 +394,7 @@ impl Convolution {
         input: &tensor::Tensor,
         output: &tensor::Tensor,
     ) -> (tensor::Tensor, tensor::Tensor, Option<tensor::Tensor>) {
-        let scale = (self.scale)(self.loops);
+        let scale = self.scale_factor;
         let delta = self
             .activation
             .delta_triple(gradient, output, &self.outputs, scale);

@@ -97,6 +97,7 @@ pub struct Feedback {
     pub(crate) flatten: bool,
     pub layers: Vec<network::Layer>,
     connect: HashMap<usize, Vec<usize>>,
+    reverse_connect: HashMap<usize, Vec<usize>>,
     pub(crate) accumulation: Accumulation,
     coupled: Vec<Vec<usize>>,
 }
@@ -246,6 +247,13 @@ impl Feedback {
             }
         }
 
+        let mut reverse_connect: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (key, value) in connect.iter() {
+            for idx in value.iter() {
+                reverse_connect.entry(*idx).or_default().push(*key);
+            }
+        }
+
         Feedback {
             inputs,
             outputs,
@@ -253,6 +261,7 @@ impl Feedback {
             flatten: false,
             layers,
             connect,
+            reverse_connect,
             accumulation,
             coupled,
         }
@@ -524,18 +533,6 @@ impl Feedback {
             combined_gradients.insert(self.layers.len(), gradient.clone());
         }
 
-        let mut connect: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (key, value) in self.connect.iter() {
-            for idx in value.iter() {
-                // {to: from} -> {from: [to1, ...]}
-                if connect.contains_key(idx) {
-                    connect.get_mut(idx).unwrap().push(*key);
-                } else {
-                    connect.insert(*idx, vec![*key]);
-                }
-            }
-        }
-
         self.layers.iter().rev().enumerate().for_each(|(i, layer)| {
             let idx = self.layers.len() - i - 1;
 
@@ -574,7 +571,7 @@ impl Feedback {
 
             // Check for skip connections.
             // Add the gradient of the skip connection to the current input gradient.
-            if let Some(targets) = connect.get(&idx) {
+            if let Some(targets) = self.reverse_connect.get(&idx) {
                 for &j in targets {
                     let skip_grad = &combined_gradients[&j];
                     gradient.add_inplace(skip_grad);
