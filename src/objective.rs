@@ -132,6 +132,83 @@ impl Function {
     }
 }
 
+/// Clamps `value` to `[min, max]` when `clamp` is `Some((min, max))`.
+#[inline]
+fn clamp_value(value: f32, clamp: Option<(f32, f32)>) -> f32 {
+    match clamp {
+        Some((min, max)) => value.clamp(min, max),
+        None => value,
+    }
+}
+
+/// Returns the total number of scalar elements in a `Triple` tensor without flattening.
+fn triple_len(data: &[Vec<Vec<f32>>]) -> usize {
+    data.iter()
+        .map(|c| c.iter().map(Vec::len).sum::<usize>())
+        .sum()
+}
+
+/// Returns the total number of scalar elements in `tensor` without allocating.
+fn tensor_len(tensor: &tensor::Tensor) -> usize {
+    match &tensor.data {
+        tensor::Data::Single(v) => v.len(),
+        tensor::Data::Triple(v) => triple_len(v),
+        _ => panic!("Inconsistent data types"),
+    }
+}
+
+/// Computes `(total_loss, gradient)` in a single pass over borrowed tensor data,
+/// applying optional gradient clamping inline.
+fn fused_loss_and_gradient<F>(
+    prediction: &tensor::Tensor,
+    target: &tensor::Tensor,
+    clamp: Option<(f32, f32)>,
+    mut step: F,
+) -> (f32, tensor::Tensor)
+where
+    F: FnMut(f32, f32) -> (f32, f32),
+{
+    let mut total_loss = 0.0_f32;
+    let gradient = match (&target.data, &prediction.data) {
+        (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
+            let gradients = trg
+                .iter()
+                .zip(prd.iter())
+                .map(|(_trg, _prd)| {
+                    _trg.iter()
+                        .zip(_prd.iter())
+                        .map(|(t, p)| {
+                            t.iter()
+                                .zip(p.iter())
+                                .map(|(&actual, &predicted)| {
+                                    let (l, g) = step(actual, predicted);
+                                    total_loss += l;
+                                    clamp_value(g, clamp)
+                                })
+                                .collect::<Vec<f32>>()
+                        })
+                        .collect::<Vec<Vec<f32>>>()
+                })
+                .collect::<Vec<Vec<Vec<f32>>>>();
+            tensor::Tensor::triple(gradients)
+        }
+        (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
+            let gradients = trg
+                .iter()
+                .zip(prd.iter())
+                .map(|(&actual, &predicted)| {
+                    let (l, g) = step(actual, predicted);
+                    total_loss += l;
+                    clamp_value(g, clamp)
+                })
+                .collect::<Vec<f32>>();
+            tensor::Tensor::single(gradients)
+        }
+        _ => panic!("Inconsistent data types"),
+    };
+    (total_loss, gradient)
+}
+
 /// Absolute error (AE) objective function.
 ///
 /// # Attributes
@@ -163,62 +240,16 @@ impl AE {
         prediction: &tensor::Tensor,
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
-        let loss: f32 = target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| (actual - predicted).abs())
-            .sum::<f32>();
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| {
-                                        if actual == predicted {
-                                            0.0
-                                        } else if actual > predicted {
-                                            -1.0
-                                        } else {
-                                            1.0
-                                        }
-                                    })
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| {
-                        if actual == predicted {
-                            0.0
-                        } else if actual > predicted {
-                            -1.0
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+            let grad = if actual == predicted {
+                0.0
+            } else if actual > predicted {
+                -1.0
+            } else {
+                1.0
+            };
+            ((actual - predicted).abs(), grad)
+        })
     }
 }
 
@@ -253,64 +284,23 @@ impl MAE {
         prediction: &tensor::Tensor,
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
-        let loss: f32 = target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| (actual - predicted).abs())
-            .sum::<f32>()
-            / target.get_flat().len() as f32;
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let length = target.get_flat().len() as f32;
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| {
-                                        if actual == predicted {
-                                            0.0
-                                        } else if actual > predicted {
-                                            -1.0 / length
-                                        } else {
-                                            1.0 / length
-                                        }
-                                    })
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| {
-                        if actual == predicted {
-                            0.0
-                        } else if actual > predicted {
-                            -1.0
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
+        let length = tensor_len(target) as f32;
+        let scale = match &target.data {
+            tensor::Data::Triple(_) => 1.0 / length,
+            _ => 1.0,
         };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        let (sum_abs, gradient) =
+            fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+                let grad = if actual == predicted {
+                    0.0
+                } else if actual > predicted {
+                    -scale
+                } else {
+                    scale
+                };
+                ((actual - predicted).abs(), grad)
+            });
+        (sum_abs / length, gradient)
     }
 }
 
@@ -345,49 +335,11 @@ impl MSE {
         prediction: &tensor::Tensor,
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
-        let length: f32 = target.get_flat().len() as f32;
-
-        let loss: f32 = target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| (actual - predicted).powi(2) / length)
-            .sum::<f32>();
-
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| -2.0 * (actual - predicted) / length)
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| -2.0 * (actual - predicted) / length)
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        let length = tensor_len(target) as f32;
+        fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+            let diff = actual - predicted;
+            (diff.powi(2) / length, -2.0 * diff / length)
+        })
     }
 }
 
@@ -422,20 +374,11 @@ impl RMSE {
         prediction: &tensor::Tensor,
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
-        let length: f32 = target.get_flat().len() as f32;
-
-        let loss: f32 = (target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| (actual - predicted).powi(2))
-            .sum::<f32>()
-            / length)
-            .sqrt();
-
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
+        match (&target.data, &prediction.data) {
             (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
+                let length = triple_len(trg) as f32;
+                let mut sum_sq = 0.0_f32;
+                let mut gradients: Vec<Vec<Vec<f32>>> = trg
                     .iter()
                     .zip(prd.iter())
                     .map(|(_trg, _prd)| {
@@ -444,41 +387,43 @@ impl RMSE {
                             .map(|(t, p)| {
                                 t.iter()
                                     .zip(p.iter())
-                                    .map(|(actual, predicted)| {
-                                        if actual == predicted {
-                                            0.0
-                                        } else {
-                                            (predicted - actual) / (length * loss)
-                                        }
+                                    .map(|(&actual, &predicted)| {
+                                        let diff = predicted - actual;
+                                        sum_sq += diff.powi(2);
+                                        diff
                                     })
                                     .collect::<Vec<f32>>()
                             })
                             .collect::<Vec<Vec<f32>>>()
                     })
                     .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
+                let loss = (sum_sq / length).sqrt();
+                let denom = length * loss;
+                for channel in &mut gradients {
+                    for row in channel {
+                        for g in row {
+                            let val = if *g == 0.0 { 0.0 } else { *g / denom };
+                            *g = clamp_value(val, self.clamp);
+                        }
+                    }
+                }
+                (loss, tensor::Tensor::triple(gradients))
             }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| {
-                        if actual == predicted {
+            (tensor::Data::Single(_), tensor::Data::Single(_)) => {
+                let length = tensor_len(target) as f32;
+                let (sum_sq, gradient) =
+                    fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+                        let diff = actual - predicted;
+                        let grad = if actual == predicted {
                             0.0
                         } else {
-                            -(actual - predicted)
-                                / ((actual - predicted).powi(2).sqrt() * length) as f32
-                        }
-                    })
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
+                            -diff / ((diff.powi(2).sqrt() * length) as f32)
+                        };
+                        (diff.powi(2), grad)
+                    });
+                ((sum_sq / length).sqrt(), gradient)
             }
             _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
         }
     }
 }
@@ -515,50 +460,10 @@ impl CrossEntropy {
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
         let eps: f32 = 1e-6;
-        let loss: f32 = -target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| {
-                let predicted = predicted.clamp(eps, 1.0 - eps);
-                actual * predicted.ln()
-            })
-            .sum::<f32>();
-
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| -actual / predicted.clamp(eps, 1.0 - eps))
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| -actual / predicted.clamp(eps, 1.0 - eps))
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+            let p = predicted.clamp(eps, 1.0 - eps);
+            (-actual * p.ln(), -actual / p)
+        })
     }
 }
 
@@ -594,56 +499,12 @@ impl BinaryCrossEntropy {
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
         let eps: f32 = 1e-6;
-        let loss: f32 = -target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| {
-                let predicted = predicted.clamp(eps, 1.0 - eps);
-                actual * predicted.ln() + (1.0 - actual) * (1.0 - predicted).ln()
-            })
-            .sum::<f32>();
-
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| {
-                                        let predicted = predicted.clamp(eps, 1.0 - eps);
-                                        (predicted - actual) / (predicted * (1.0 - predicted))
-                                    })
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| {
-                        let predicted = predicted.clamp(eps, 1.0 - eps);
-                        (predicted - actual) / (predicted * (1.0 - predicted))
-                    })
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+            let p = predicted.clamp(eps, 1.0 - eps);
+            let loss = -(actual * p.ln() + (1.0 - actual) * (1.0 - p).ln());
+            let grad = (p - actual) / (p * (1.0 - p));
+            (loss, grad)
+        })
     }
 }
 
@@ -679,55 +540,15 @@ impl KLDivergence {
         target: &tensor::Tensor,
     ) -> (f32, tensor::Tensor) {
         let eps: f32 = 1e-6;
-        let loss: f32 = target
-            .get_flat()
-            .iter()
-            .zip(prediction.get_flat().iter())
-            .map(|(actual, predicted)| {
-                if *actual <= 0.0 {
-                    0.0
-                } else {
-                    actual * (actual / predicted.clamp(eps, 1.0 - eps)).ln()
-                }
-            })
-            .sum::<f32>();
-
-        let gradient: tensor::Tensor = match (&target.data, &prediction.data) {
-            (tensor::Data::Triple(trg), tensor::Data::Triple(prd)) => {
-                let gradients: Vec<Vec<Vec<f32>>> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(_trg, _prd)| {
-                        _trg.iter()
-                            .zip(_prd.iter())
-                            .map(|(t, p)| {
-                                t.iter()
-                                    .zip(p.iter())
-                                    .map(|(actual, predicted)| {
-                                        -actual / predicted.clamp(eps, 1.0 - eps)
-                                    })
-                                    .collect::<Vec<f32>>()
-                            })
-                            .collect::<Vec<Vec<f32>>>()
-                    })
-                    .collect::<Vec<Vec<Vec<f32>>>>();
-                tensor::Tensor::triple(gradients)
-            }
-            (tensor::Data::Single(trg), tensor::Data::Single(prd)) => {
-                let gradients: Vec<f32> = trg
-                    .iter()
-                    .zip(prd.iter())
-                    .map(|(actual, predicted)| -actual / predicted.clamp(eps, 1.0 - eps))
-                    .collect::<Vec<f32>>();
-                tensor::Tensor::single(gradients)
-            }
-            _ => panic!("Inconsistent data types"),
-        };
-
-        match self.clamp {
-            Some((min, max)) => (loss, gradient.clamp(min, max)),
-            None => (loss, gradient),
-        }
+        fused_loss_and_gradient(prediction, target, self.clamp, |actual, predicted| {
+            let p = predicted.clamp(eps, 1.0 - eps);
+            let loss = if actual <= 0.0 {
+                0.0
+            } else {
+                actual * (actual / p).ln()
+            };
+            (loss, -actual / p)
+        })
     }
 }
 
@@ -890,5 +711,76 @@ mod tests {
             format!("{}", Function::create(Objective::KLDivergence, None)),
             "\t\tKLDivergence (gradient clamp=(-inf, inf))"
         );
+    }
+
+    #[test]
+    fn test_triple_tensors_and_clamping() {
+        let (prediction, target) = create_test_tensors();
+        let pred_triple = prediction.reshape(crate::tensor::Shape::Triple(1, 2, 2));
+        let targ_triple = target.reshape(crate::tensor::Shape::Triple(1, 2, 2));
+
+        // AE Triple + clamp
+        let ae = Function::create(Objective::AE, Some((-0.5, 0.5)));
+        let (loss, grad) = ae.loss(&pred_triple, &targ_triple);
+        assert!((loss - 1.6).abs() < 1e-6);
+        assert_eq!(grad.get_flat(), vec![0.5, 0.5, -0.5, -0.5]);
+
+        // MAE Triple (divides gradient by n = 4)
+        let mae = Function::create(Objective::MAE, Some((-0.2, 0.2)));
+        let (loss, grad) = mae.loss(&pred_triple, &targ_triple);
+        assert!((loss - 0.4).abs() < 1e-6);
+        assert_eq!(grad.get_flat(), vec![0.2, 0.2, -0.2, -0.2]);
+
+        // MSE Triple + clamp
+        let mse = Function::create(Objective::MSE, Some((-0.2, 0.2)));
+        let (loss, grad) = mse.loss(&pred_triple, &targ_triple);
+        assert!((loss - 0.225).abs() < 1e-6);
+        let expected_mse = vec![0.05, 0.1, -0.2, -0.2];
+        for (a, b) in grad.get_flat().iter().zip(expected_mse.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // RMSE Triple + clamp
+        let rmse = Function::create(Objective::RMSE, Some((-0.2, 0.2)));
+        let (loss, grad) = rmse.loss(&pred_triple, &targ_triple);
+        let expected_rmse_loss = 0.4743416490252569_f32;
+        assert!((loss - expected_rmse_loss).abs() < 1e-6);
+        let denom = 4.0 * expected_rmse_loss;
+        let expected_rmse_grad = [
+            (0.1 / denom).clamp(-0.2, 0.2),
+            (0.2 / denom).clamp(-0.2, 0.2),
+            (-0.7 / denom).clamp(-0.2, 0.2),
+            (-0.6 / denom).clamp(-0.2, 0.2),
+        ];
+        for (a, b) in grad.get_flat().iter().zip(expected_rmse_grad.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // RMSE Triple zero-loss edge case (no NaN)
+        let rmse_unclamped = Function::create(Objective::RMSE, None);
+        let (zero_loss, zero_grad) = rmse_unclamped.loss(&pred_triple, &pred_triple);
+        assert_eq!(zero_loss, 0.0);
+        assert_eq!(zero_grad.get_flat(), vec![0.0, 0.0, 0.0, 0.0]);
+
+        // BinaryCrossEntropy Triple
+        let bce = Function::create(Objective::BinaryCrossEntropy, None);
+        let (loss, grad) = bce.loss(&pred_triple, &targ_triple);
+        assert!((loss - 2.448767603172127).abs() < 1e-6);
+        let expected_bce = vec![1.111111111111111, 1.25, -3.333333333333333, -2.5];
+        for (a, b) in grad.get_flat().iter().zip(expected_bce.iter()) {
+            assert!((a - b).abs() < 1e-6);
+        }
+
+        // KLDivergence Triple
+        let kld = Function::create(Objective::KLDivergence, None);
+        let kld_pred = Tensor::single(vec![1.0, 1.0, 1.0, 1.0])
+            .reshape(crate::tensor::Shape::Triple(1, 2, 2));
+        let kld_targ = Tensor::single(vec![1.0, 1.0, 1.1, 1.0])
+            .reshape(crate::tensor::Shape::Triple(1, 2, 2));
+        let (loss, grad) = kld.loss(&kld_pred, &kld_targ);
+        assert!((loss - 0.10484119778475744).abs() <= 1e-5);
+        for (a, b) in grad.get_flat().iter().zip([-1.0, -1.0, -1.1, -1.0].iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
     }
 }
