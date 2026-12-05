@@ -1789,9 +1789,9 @@ mod tests {
 
         let _weight_gradient = vec![
             tensor::Tensor::quadruple(vec![
-                vec![vec![vec![117., 117.]; 2]; 27],
-                vec![vec![vec![117., 117.]; 2]; 27],
-                vec![vec![vec![0.0, 0.0]; 2]; 27],
+                vec![vec![vec![117., 117.]; 2]; 2],
+                vec![vec![vec![117., 117.]; 2]; 2],
+                vec![vec![vec![0.0, 0.0]; 2]; 2],
             ]),
             tensor::Tensor::double(vec![
                 vec![
