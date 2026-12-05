@@ -178,6 +178,48 @@ fn main() {
 ## Releases
 
 <details>
+  <summary>v3.0.0 – Bug-fixes and performance improvements.</summary>
+
+  Remove docstring example (triggers doctest).<br>
+  Parallel network updates.<br>
+  References instead of clones.<br>
+  Optimize the dense network by reducing allocations.<br>
+  Precompute/cache scale factor. Predefine the reverse connect map to avoid needing to recreate it every time.<br>
+  Inference simplification by reducing allocations.<br>
+  Parallel gradient reduction.<br>
+  Only pad if padding is nonzero. Ensure proper bounds by precomputing valid range.<br>
+  Fuse loss to reduce cloning. Split out helpers, and reuse across methods.<br>
+  Skip redundant allocation and computations.<br>
+  Dropout mutate inplace.<br>
+  Optimize the calculations of Adam and AdamW by computing shared numers once.<br>
+  Shuffle and standardize.<br>
+  Batch and shuffle each epoch individually.<br>
+  Improve early stopping, and reset to best layer before improvement stopped.<br>
+  Use He/Kaiming or Xavier/Golort scaling for weight initialization based on activation type.<br>
+  Expected shape wrt. kernel.<br>
+  Don't compute double jacobian in softmax crossentropy.<br>
+  Add skips to feedback backward and correct incorrect indexing. Improve COUPLE gradient accumulating.<br>
+  Improve partial eq for tensors.<br>
+  Multiple skips to same layer and account for other accumulation methods.<br>
+  Additional check for zero momentums in RMSprop update.<br>
+  Add inverted dropout and create and return the mask data to backward pass.<br>
+  Randomized seed based on time.<br>
+  Reset all training flags (remove break).<br>
+  Scale batch losses by batch size for stability. And handle NestedOptional in scalar multiplication.<br>
+  Maxpool take height and with from input, not output. Optimize gradient calculation slightly.<br>
+  Handle stride and dilation consistently in convolution backward pass, and correct the igradient computation.<br>
+  Correct some loss calculations.<br>
+  Correct softmax backward function by passing upstream gradient and correct calculation.<br>
+  Add div by scalar on tensor.<br>
+  Create parents if nonexistent.<br>
+
+  Benchmarking `benches/benchmark.rs` (mnist version):
+
+  * v3.0.0: 13.595249491s (1.46x speedup  from v2.6.2)
+  * v2.6.2: 19.826974433s
+</details>
+
+<details>
   <summary>v2.6.2 – Fixed-size vectors and reduced redundant cloning.</summary>
 
   Use fixed-size vectors where possible to increase performance.<br>
