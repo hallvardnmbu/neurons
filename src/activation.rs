@@ -12,6 +12,20 @@ pub enum Activation {
     Linear,
 }
 
+impl Activation {
+    /// Returns the uniform initialization bound `limit` for `U(-limit, limit)`
+    /// using He/Kaiming scaling for `ReLU`/`LeakyReLU` and Xavier/Glorot scaling otherwise.
+    pub(crate) fn initialize(&self, fan_in: usize, fan_out: usize) -> f32 {
+        match self {
+            Activation::ReLU | Activation::LeakyReLU => (6.0 / fan_in.max(1) as f32).sqrt(),
+            Activation::Sigmoid
+            | Activation::Tanh
+            | Activation::Softmax
+            | Activation::Linear => (6.0 / (fan_in + fan_out).max(1) as f32).sqrt(),
+        }
+    }
+}
+
 /// Wrapper for the different activation functions.
 #[derive(Clone)]
 pub enum Function {
