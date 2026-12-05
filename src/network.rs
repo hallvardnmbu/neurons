@@ -940,8 +940,8 @@ impl Network {
                     .fold(
                         || (Vec::new(), Vec::new(), 0.0_f32, 0_usize),
                         |mut acc, (input, target)| {
-                            let (preactivated, activated, maxpools, feedbacks) =
-                                self.forward(input);
+                            let (preactivated, activated, maxpools, feedbacks, combined_skips) =
+                                self.forward_with_skips(input);
                             let (loss, gradient) =
                                 self.objective.loss(&activated.last().unwrap(), target);
 
@@ -956,6 +956,7 @@ impl Network {
                                     &activated,
                                     &maxpools,
                                     feedbacks,
+                                    Some(&combined_skips),
                                 );
                                 (wg, bg, loss, 1)
                             } else {
@@ -965,6 +966,7 @@ impl Network {
                                     &activated,
                                     &maxpools,
                                     feedbacks,
+                                    Some(&combined_skips),
                                     &mut acc.0,
                                     &mut acc.1,
                                 );
@@ -1166,11 +1168,14 @@ impl Network {
     /// according to `self.skipaccumulation`.
     fn combine_skip(&self, main: &tensor::Tensor, skip: &tensor::Tensor) -> tensor::Tensor {
         let mut x = main.clone();
-        let mut _x = skip.clone();
-        if _x.shape != x.shape {
-            _x = _x.reshape(x.shape.clone());
-        }
-        Self::accumulate(&self.skipaccumulation, &mut x, &[&_x]);
+        let reshaped;
+        let skip_ref = if skip.shape != x.shape {
+            reshaped = skip.clone().reshape(x.shape.clone());
+            &reshaped
+        } else {
+            skip
+        };
+        Self::accumulate(&self.skipaccumulation, &mut x, &[skip_ref]);
         x
     }
 
@@ -1183,21 +1188,60 @@ impl Network {
         Vec<Option<tensor::Tensor>>,
         Vec<Vec<tensor::Tensor>>,
     ) {
-        let mut preactivated: Vec<tensor::Tensor> = Vec::new();
-        let mut activated: Vec<tensor::Tensor> = vec![input.clone()];
-        let mut maxpools: Vec<Option<tensor::Tensor>> = Vec::new();
+        let (preactivated, activated, maxpools, feedbacks, _) = self.forward_impl(input, false);
+        (preactivated, activated, maxpools, feedbacks)
+    }
+
+    /// Compute the forward pass while also retaining combined skip-connection inputs
+    /// keyed by target layer index so `backward_impl` can reuse them without recomputing.
+    fn forward_with_skips(
+        &self,
+        input: &tensor::Tensor,
+    ) -> (
+        Vec<tensor::Tensor>,
+        Vec<tensor::Tensor>,
+        Vec<Option<tensor::Tensor>>,
+        Vec<Vec<tensor::Tensor>>,
+        HashMap<usize, tensor::Tensor>,
+    ) {
+        self.forward_impl(input, true)
+    }
+
+    fn forward_impl(
+        &self,
+        input: &tensor::Tensor,
+        cache_skips: bool,
+    ) -> (
+        Vec<tensor::Tensor>,
+        Vec<tensor::Tensor>,
+        Vec<Option<tensor::Tensor>>,
+        Vec<Vec<tensor::Tensor>>,
+        HashMap<usize, tensor::Tensor>,
+    ) {
+        let mut preactivated: Vec<tensor::Tensor> = Vec::with_capacity(self.layers.len());
+        let mut activated: Vec<tensor::Tensor> = Vec::with_capacity(self.layers.len() + 1);
+        activated.push(input.clone());
+        let mut maxpools: Vec<Option<tensor::Tensor>> = Vec::with_capacity(self.layers.len());
         let mut feedbacks: Vec<Vec<tensor::Tensor>> = Vec::new();
+        let mut combined_skips: HashMap<usize, tensor::Tensor> = HashMap::new();
 
         for i in 0..self.layers.len() {
-            let mut x = activated.last().unwrap().clone();
-
             // Check if the layer should account for a skip connection.
-            if let Some(&from_idx) = self.connect.get(&i) {
-                x = self.combine_skip(&x, &activated[from_idx]);
-            }
+            let combined;
+            let x: &tensor::Tensor = if let Some(&from_idx) = self.connect.get(&i) {
+                let c = self.combine_skip(&activated[i], &activated[from_idx]);
+                if cache_skips {
+                    combined_skips.entry(i).or_insert(c)
+                } else {
+                    combined = c;
+                    &combined
+                }
+            } else {
+                &activated[i]
+            };
 
             // Perform the forward pass of the current layer.
-            let (mut pre, mut post, mut max, fbs) = self._forward(&x, i, i + 1);
+            let (mut pre, mut post, mut max, fbs) = self._forward(x, i, i + 1);
 
             // Store the outputs of the current layer.
             preactivated.append(&mut pre);
@@ -1211,32 +1255,40 @@ impl Network {
 
                 // Perform the forward pass of the feedback loop.
                 // TODO: Handle feedback blocks inside loopbacks. Or; panic?
-                let mut fpres: Vec<Vec<tensor::Tensor>> = Vec::new();
-                let mut fposts: Vec<Vec<tensor::Tensor>> =
-                    vec![vec![activated.last().unwrap().clone()]];
-                let mut fmaxs: Vec<Vec<Option<tensor::Tensor>>> = Vec::new();
-                for _ in 0..iterations {
-                    let mut current: tensor::Tensor =
-                        fposts.last().unwrap().last().unwrap().clone();
+                let mut fpres: Vec<Vec<tensor::Tensor>> = Vec::with_capacity(iterations);
+                let mut fposts: Vec<Vec<tensor::Tensor>> = Vec::with_capacity(iterations);
+                let mut fmaxs: Vec<Vec<Option<tensor::Tensor>>> = Vec::with_capacity(iterations);
+                for iter_idx in 0..iterations {
+                    let prev_out = if iter_idx == 0 {
+                        activated.last().unwrap()
+                    } else {
+                        fposts.last().unwrap().last().unwrap()
+                    };
 
                     // Reshaping the last activated tensor in cases of flattened output.
                     let inputs = self.layers[into].inputs();
-                    if inputs != self.layers[i].outputs() {
-                        current = current.reshape(inputs.clone());
-                    }
-
-                    if inskips {
-                        current.add_inplace(&activated[into]);
+                    let mut current_owned;
+                    let current: &tensor::Tensor = if inputs != self.layers[i].outputs() {
+                        current_owned = prev_out.clone().reshape(inputs.clone());
+                        if inskips {
+                            current_owned.add_inplace(&activated[into]);
+                            // TODO: Handle other accumulation methods.
+                        }
+                        &current_owned
+                    } else if inskips {
+                        current_owned = prev_out.clone();
+                        current_owned.add_inplace(&activated[into]);
                         // TODO: Handle other accumulation methods.
-                    }
+                        &current_owned
+                    } else {
+                        prev_out
+                    };
 
-                    let (fpre, fpost, fmax, _) = self._forward(&current, into, i + 1);
+                    let (fpre, fpost, fmax, _) = self._forward(current, into, i + 1);
                     fpres.push(fpre);
                     fposts.push(fpost);
                     fmaxs.push(fmax);
                 }
-
-                fposts.remove(0);
 
                 // Store the outputs of the loopback layers.
                 // TODO: Only combine these if the network is training.
@@ -1332,7 +1384,7 @@ impl Network {
             }
         }
 
-        (preactivated, activated, maxpools, feedbacks)
+        (preactivated, activated, maxpools, feedbacks, combined_skips)
     }
 
     /// Compute the forward pass for the specified range of layers.
@@ -1360,13 +1412,14 @@ impl Network {
         Vec<Option<tensor::Tensor>>,
         Vec<Vec<tensor::Tensor>>,
     ) {
-        let mut preactivated: Vec<tensor::Tensor> = Vec::new();
-        let mut activated: Vec<tensor::Tensor> = vec![input.clone()];
-        let mut maxpools: Vec<Option<tensor::Tensor>> = Vec::new();
+        let len = to.saturating_sub(from);
+        let mut preactivated: Vec<tensor::Tensor> = Vec::with_capacity(len);
+        let mut activated: Vec<tensor::Tensor> = Vec::with_capacity(len);
+        let mut maxpools: Vec<Option<tensor::Tensor>> = Vec::with_capacity(len);
         let mut feedbacks: Vec<Vec<tensor::Tensor>> = Vec::new();
 
         for layer in &self.layers[from..to] {
-            let x = activated.last().unwrap();
+            let x = activated.last().unwrap_or(input);
 
             match layer {
                 Layer::Dense(layer) => {
@@ -1403,10 +1456,6 @@ impl Network {
             };
         }
 
-        // Removing the input clone from the activated vector.
-        // As this is present in the `forward` function.
-        activated.remove(0);
-
         (preactivated, activated, maxpools, feedbacks)
     }
 
@@ -1430,9 +1479,18 @@ impl Network {
         activated: &Vec<tensor::Tensor>,
         maxpools: &Vec<Option<tensor::Tensor>>,
         feedbacks: Vec<Vec<tensor::Tensor>>,
+        combined_skips: Option<&HashMap<usize, tensor::Tensor>>,
     ) -> (Vec<tensor::Tensor>, Vec<Option<tensor::Tensor>>) {
-        self.backward_impl(gradient, preactivated, activated, maxpools, feedbacks, None)
-            .expect("backward_impl with None must return gradients")
+        self.backward_impl(
+            gradient,
+            preactivated,
+            activated,
+            maxpools,
+            feedbacks,
+            combined_skips,
+            None,
+        )
+        .expect("backward_impl with None must return gradients")
     }
 
     fn backward_into(
@@ -1442,6 +1500,7 @@ impl Network {
         activated: &Vec<tensor::Tensor>,
         maxpools: &Vec<Option<tensor::Tensor>>,
         feedbacks: Vec<Vec<tensor::Tensor>>,
+        combined_skips: Option<&HashMap<usize, tensor::Tensor>>,
         weight_acc: &mut [tensor::Tensor],
         bias_acc: &mut [Option<tensor::Tensor>],
     ) {
@@ -1451,6 +1510,7 @@ impl Network {
             activated,
             maxpools,
             feedbacks,
+            combined_skips,
             Some((weight_acc, bias_acc)),
         );
     }
@@ -1462,6 +1522,7 @@ impl Network {
         activated: &Vec<tensor::Tensor>,
         maxpools: &Vec<Option<tensor::Tensor>>,
         mut feedbacks: Vec<Vec<tensor::Tensor>>,
+        combined_skips: Option<&HashMap<usize, tensor::Tensor>>,
         mut acc: Option<(&mut [tensor::Tensor], &mut [Option<tensor::Tensor>])>,
     ) -> Option<(Vec<tensor::Tensor>, Vec<Option<tensor::Tensor>>)> {
         let mut gradients: Vec<tensor::Tensor> = vec![gradient];
@@ -1475,8 +1536,12 @@ impl Network {
 
             let combined_input;
             let input: &tensor::Tensor = if let Some(&from_idx) = self.connect.get(&idx) {
-                combined_input = self.combine_skip(&activated[idx], &activated[from_idx]);
-                &combined_input
+                if let Some(cached) = combined_skips.and_then(|m| m.get(&idx)) {
+                    cached
+                } else {
+                    combined_input = self.combine_skip(&activated[idx], &activated[from_idx]);
+                    &combined_input
+                }
             } else {
                 &activated[idx]
             };
@@ -1947,7 +2012,7 @@ mod tests {
         let gradient = tensor::Tensor::single(vec![1.0; 5]);
 
         let (weight_gradient, bias_gradient) =
-            network.backward(gradient, &pre, &post, &max, Vec::new());
+            network.backward(gradient, &pre, &post, &max, Vec::new(), None);
 
         let _weight_gradient = vec![
             tensor::Tensor::quadruple(vec![
@@ -2060,7 +2125,7 @@ mod tests {
         let gradient = tensor::Tensor::single(vec![1.0; 5]);
 
         let (weight_gradients, bias_gradients) =
-            network.backward(gradient, &pre, &post, &max, Vec::new());
+            network.backward(gradient, &pre, &post, &max, Vec::new(), None);
 
         network.update(0, weight_gradients, bias_gradients);
 
@@ -2669,7 +2734,8 @@ mod tests {
             let input = tensor::Tensor::single(vec![1.2, -0.8]);
             let (pre, post, max, fbs) = network.forward(&input);
             let out_grad = tensor::Tensor::single(vec![1.0, -0.5]);
-            let (weight_gradients, _) = network.backward(out_grad.clone(), &pre, &post, &max, fbs);
+            let (weight_gradients, _) =
+                network.backward(out_grad.clone(), &pre, &post, &max, fbs, None);
 
             // Finite-difference check on every weight in every layer.
             let eps = 1e-3;
@@ -2799,5 +2865,48 @@ mod tests {
         let (loss, acc) = net.validate(&[&x1, &x2], &[&y1, &y2], 1e-6);
         assert!(loss.is_finite() && loss >= 0.0);
         assert!((0.0..=1.0).contains(&acc));
+    }
+
+    #[test]
+    fn test_forward_with_skips_matches_uncached_backward() {
+        let modes = [
+            feedback::Accumulation::Add,
+            feedback::Accumulation::Subtract,
+            feedback::Accumulation::Multiply,
+            feedback::Accumulation::Overwrite,
+            feedback::Accumulation::Mean,
+        ];
+        let input = tensor::Tensor::single(vec![1.2, -0.8]);
+        let out_grad = tensor::Tensor::single(vec![0.7, -0.4]);
+
+        for mode in modes {
+            let mut net = build_infer_test_network();
+            net.set_accumulation(mode.clone(), feedback::Accumulation::Add);
+            net.connect(0, 2);
+            net.connect(1, 3);
+
+            let (pre, post, max, fbs) = net.forward(&input);
+            let (wg_uncached, bg_uncached) =
+                net.backward(out_grad.clone(), &pre, &post, &max, fbs, None);
+
+            let (pre_c, post_c, max_c, fbs_c, combined_skips) = net.forward_with_skips(&input);
+            assert_eq!(pre_c, pre, "mode={mode}");
+            assert_eq!(post_c, post, "mode={mode}");
+            assert_eq!(max_c, max, "mode={mode}");
+            assert!(combined_skips.contains_key(&2));
+            assert!(combined_skips.contains_key(&3));
+            assert_eq!(combined_skips.len(), 2);
+
+            let (wg_cached, bg_cached) = net.backward(
+                out_grad.clone(),
+                &pre_c,
+                &post_c,
+                &max_c,
+                fbs_c,
+                Some(&combined_skips),
+            );
+            assert_eq!(wg_cached, wg_uncached, "mode={mode}");
+            assert_eq!(bg_cached, bg_uncached, "mode={mode}");
+        }
     }
 }
