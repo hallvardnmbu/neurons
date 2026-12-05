@@ -2,7 +2,12 @@
 
 use crate::random;
 
+use std::cell::RefCell;
 use std::sync::Arc;
+
+thread_local! {
+    static RNG: RefCell<random::Generator> = RefCell::new(random::Generator::seeded());
+}
 
 pub type Scale = Arc<dyn Fn(f32) -> f32 + Send + Sync>;
 
@@ -1106,66 +1111,43 @@ impl Tensor {
         }
     }
 
-    /// Randomly sets elements of the `Tensor` to zero with a given probability `dropout`,
-    /// scales kept elements by `1.0 / (1.0 - dropout)` (inverted dropout), and returns
-    /// the binary/scaled mask `Tensor`.
-    pub fn dropout(&mut self, dropout: f32) -> Self {
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut f32)) {
+        match &mut self.data {
+            Data::Single(data) => data.iter_mut().for_each(&mut f),
+            Data::Double(data) => data.iter_mut().for_each(|r| r.iter_mut().for_each(&mut f)),
+            Data::Triple(data) => data
+                .iter_mut()
+                .for_each(|c| c.iter_mut().for_each(|r| r.iter_mut().for_each(&mut f))),
+            Data::Quadruple(data) => data.iter_mut().for_each(|b| {
+                b.iter_mut()
+                    .for_each(|c| c.iter_mut().for_each(|r| r.iter_mut().for_each(&mut f)))
+            }),
+            _ => panic!("`Quintuple` is meant for maxpool indices."),
+        }
+    }
+
+    /// Randomly sets elements of the `Tensor` to zero in place with a given probability
+    /// `dropout` and scales kept elements by `1.0 / (1.0 - dropout)` (inverted dropout).
+    pub fn dropout(&mut self, dropout: f32) {
         if dropout <= 0.0 {
-            return Tensor::ones(self.shape.clone());
+            return;
         }
         if dropout >= 1.0 {
-            *self = Tensor::zeros(self.shape.clone());
-            return Tensor::zeros(self.shape.clone());
+            self.for_each_mut(|x| *x = 0.0);
+            return;
         }
 
-        let mut generator = random::Generator::seeded();
         let scale = 1.0 / (1.0 - dropout);
-        let mut step = |x: &mut f32| -> f32 {
-            if generator.generate(0.0, 1.0) < dropout {
-                *x = 0.0;
-                0.0
-            } else {
-                *x *= scale;
-                scale
-            }
-        };
-
-        let mask_data = match &mut self.data {
-            Data::Single(data) => Data::Single(data.iter_mut().map(&mut step).collect()),
-            Data::Double(data) => Data::Double(
-                data.iter_mut()
-                    .map(|r| r.iter_mut().map(&mut step).collect())
-                    .collect(),
-            ),
-            Data::Triple(data) => Data::Triple(
-                data.iter_mut()
-                    .map(|c| {
-                        c.iter_mut()
-                            .map(|r| r.iter_mut().map(&mut step).collect())
-                            .collect()
-                    })
-                    .collect(),
-            ),
-            Data::Quadruple(data) => Data::Quadruple(
-                data.iter_mut()
-                    .map(|b| {
-                        b.iter_mut()
-                            .map(|c| {
-                                c.iter_mut()
-                                    .map(|r| r.iter_mut().map(&mut step).collect())
-                                    .collect()
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            ),
-            _ => panic!("`Quintuple` is meant for maxpool indices."),
-        };
-
-        Tensor {
-            shape: self.shape.clone(),
-            data: mask_data,
-        }
+        RNG.with(|rng| {
+            let mut generator = rng.borrow_mut();
+            self.for_each_mut(|x| {
+                if generator.generate(0.0, 1.0) < dropout {
+                    *x = 0.0;
+                } else {
+                    *x *= scale;
+                }
+            });
+        });
     }
 
     /// Clamp the values of the `Tensor` to a given interval [`min`, `max`].
@@ -1456,40 +1438,28 @@ mod tests {
     #[test]
     fn test_tensor_dropout() {
         let mut tensor = Tensor::single(vec![1.0, 2.0, 3.0]);
-        let mask = tensor.dropout(1.0);
+        tensor.dropout(1.0);
         assert_eq!(tensor.data, Data::Single(vec![0.0, 0.0, 0.0]));
-        assert_eq!(mask.data, Data::Single(vec![0.0, 0.0, 0.0]));
 
         let mut tensor = Tensor::triple(vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]]);
-        let mask = tensor.dropout(0.0);
+        tensor.dropout(0.0);
         assert_eq!(
             tensor.data,
             Data::Triple(vec![vec![vec![1.0, 2.0], vec![3.0, 4.0]]])
         );
-        assert_eq!(
-            mask.data,
-            Data::Triple(vec![vec![vec![1.0, 1.0], vec![1.0, 1.0]]])
-        );
 
-        // Inverted dropout: kept elements are scaled by 1 / (1 - p), and mask matches.
         let p = 0.5;
         let expected_scale = 1.0 / (1.0 - p);
         let original = vec![2.0; 64];
         let mut a = Tensor::single(original.clone());
-        let mask_a = a.dropout(p);
-        assert_eq!(mask_a.shape, a.shape);
-
-        let a_vals = a.get_flat();
-        let mask_vals = mask_a.get_flat();
-        for ((&orig, &dropped), &m) in original.iter().zip(a_vals.iter()).zip(mask_vals.iter()) {
-            assert!(m == 0.0 || (m - expected_scale).abs() < 1e-6);
-            assert!((dropped - orig * m).abs() < 1e-6);
+        a.dropout(p);
+        for &val in a.get_flat().iter() {
+            assert!(val == 0.0 || (val - 2.0 * expected_scale).abs() < 1e-6);
         }
 
-        // Dynamic seeding: consecutive dropout calls produce distinct masks.
         let mut b = Tensor::single(original);
-        let mask_b = b.dropout(p);
-        assert_ne!(mask_a.data, mask_b.data);
+        b.dropout(p);
+        assert_ne!(a.data, b.data);
     }
 
     #[test]
