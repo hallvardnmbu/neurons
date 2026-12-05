@@ -2,8 +2,6 @@
 
 use crate::{activation, tensor};
 
-use std::sync::Arc;
-
 /// A dense layer.
 ///
 /// # Attributes
@@ -23,7 +21,7 @@ pub struct Dense {
     pub(crate) outputs: tensor::Shape,
 
     pub(crate) loops: f32,
-    pub(crate) scale: tensor::Scale,
+    pub(crate) scale_factor: f32,
 
     pub(crate) weights: tensor::Tensor,
     pub(crate) bias: Option<tensor::Tensor>,
@@ -47,7 +45,7 @@ impl std::fmt::Display for Dense {
                 f,
                 "\t\t\tloops: {} (scaling factor: {})\n",
                 self.loops,
-                (self.scale)(self.loops)
+                self.scale_factor
             )?;
         }
         write!(f, "\t\t)")?;
@@ -85,7 +83,7 @@ impl Dense {
             inputs,
             outputs,
             loops: 1.0,
-            scale: Arc::new(|x| 1.0 / x),
+            scale_factor: 1.0,
             weights: tensor::Tensor::random(tensor::Shape::Double(output, input), -limit, limit),
             bias: match bias {
                 true => Some(tensor::Tensor::random(
@@ -159,7 +157,7 @@ impl Dense {
             tensor::Shape::Triple(_, _, _) => &gradient.flatten(),
             _ => panic!("Invalid gradient shape."),
         };
-        let scale = (self.scale)(self.loops);
+        let scale = self.scale_factor;
         let delta = match self.activation {
             activation::Function::Softmax(_) => {
                 let mut delta = self.activation.backward(output, gradient);

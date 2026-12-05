@@ -8,6 +8,7 @@ use crate::{
 use rayon::prelude::*;
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 
 /// Layer types of the network.
@@ -99,6 +100,7 @@ pub struct Network {
     loopaccumulation: feedback::Accumulation,
 
     pub connect: HashMap<usize, usize>,
+    reverse_connect: HashMap<usize, Vec<usize>>,
     skipaccumulation: feedback::Accumulation,
 
     optimizer: optimizer::Optimizer,
@@ -175,6 +177,7 @@ impl Network {
             loopbacks: HashMap::new(),
             loopaccumulation: feedback::Accumulation::Mean,
             connect: HashMap::new(),
+            reverse_connect: HashMap::new(),
             skipaccumulation: feedback::Accumulation::Add,
             optimizer: optimizer::SGD::create(0.1, None),
             objective: objective::Function::create(objective::Objective::MSE, None),
@@ -581,16 +584,16 @@ impl Network {
         for k in into..outof + 1 {
             match &mut self.layers[k] {
                 Layer::Dense(layer) => {
-                    layer.scale = Arc::clone(&scale);
-                    layer.loops += iterations as f32
+                    layer.loops += iterations as f32;
+                    layer.scale_factor = scale(layer.loops);
                 }
                 Layer::Convolution(layer) => {
-                    layer.scale = Arc::clone(&scale);
-                    layer.loops += iterations as f32
+                    layer.loops += iterations as f32;
+                    layer.scale_factor = scale(layer.loops);
                 }
                 Layer::Deconvolution(layer) => {
-                    layer.scale = Arc::clone(&scale);
-                    layer.loops += iterations as f32
+                    layer.loops += iterations as f32;
+                    layer.scale_factor = scale(layer.loops);
                 }
                 Layer::Maxpool(layer) => layer.loops += iterations as f32,
                 Layer::Feedback(_) => panic!("Loop connection includes feedback block."),
@@ -665,6 +668,7 @@ impl Network {
 
         // Store the skip connection for use in the propagation.
         self.connect.insert(into, infrom);
+        self.reverse_connect.entry(infrom).or_default().push(into);
     }
 
     /// Extract the total number of parameters in the network.
@@ -1417,11 +1421,6 @@ impl Network {
         let mut weight_gradient: Vec<tensor::Tensor> = Vec::new();
         let mut bias_gradient: Vec<Option<tensor::Tensor>> = Vec::new();
 
-        let mut connect: HashMap<usize, Vec<usize>> = HashMap::new();
-        for (&to, &from) in self.connect.iter() {
-            // {to: from} -> {from: [to1, ...]}
-            connect.entry(from).or_default().push(to);
-        }
         let mut combined_gradients: HashMap<usize, tensor::Tensor> = HashMap::new();
 
         self.layers.iter().rev().enumerate().for_each(|(i, layer)| {
@@ -1489,7 +1488,7 @@ impl Network {
 
             // If the input has one or more skip connections,
             // accumulate the gradients from all targets.
-            if let Some(targets) = connect.get(&idx) {
+            if let Some(targets) = self.reverse_connect.get(&idx) {
                 for &to_idx in targets {
                     let mut grad_skip = combined_gradients[&to_idx].clone();
                     match self.skipaccumulation {
