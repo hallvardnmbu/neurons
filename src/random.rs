@@ -85,17 +85,6 @@ impl Generator {
     /// # Arguments
     ///
     /// * `values` - The values to shuffle.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use neurons::random;
-    ///
-    /// let mut generator = random::Generator::create(12345);
-    /// let mut values = vec![1, 2, 3, 4, 5];
-    /// generator.shuffle(&mut values);
-    /// println!("{:?}", values);
-    /// ```
     pub fn shuffle(&mut self, values: &mut Vec<usize>) {
         for i in 0..values.len() {
             let j = (self.generate(0.0, values.len() as f32) as usize).min(values.len() - 1);
