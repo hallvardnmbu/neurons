@@ -80,12 +80,13 @@ impl Dense {
             (tensor::Shape::Single(input), tensor::Shape::Single(output)) => (*input, *output),
             _ => panic!("Invalid input- and output shape."),
         };
+        let limit = activation.initialize(input, output);
         Dense {
             inputs,
             outputs,
             loops: 1.0,
             scale: Arc::new(|x| 1.0 / x),
-            weights: tensor::Tensor::random(tensor::Shape::Double(output, input), -1.0, 1.0),
+            weights: tensor::Tensor::random(tensor::Shape::Double(output, input), -limit, limit),
             bias: match bias {
                 true => Some(tensor::Tensor::random(
                     tensor::Shape::Single(output),

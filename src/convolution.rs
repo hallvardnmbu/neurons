@@ -154,12 +154,18 @@ impl Convolution {
         let outputs = Convolution::calculate_output_size(
             &inputs, &filters, &kernel, &stride, &padding, &dilation,
         );
+        let size = kernel.0 * kernel.1;
+        let limit = activation.initialize(ic * size, filters * size);
         Convolution {
             inputs,
             outputs,
             kernels: (0..filters)
                 .map(|_| {
-                    tensor::Tensor::random(tensor::Shape::Triple(ic, kernel.0, kernel.1), -1.0, 1.0)
+                    tensor::Tensor::random(
+                        tensor::Shape::Triple(ic, kernel.0, kernel.1),
+                        -limit,
+                        limit,
+                    )
                 })
                 .collect(),
             activation: activation::Function::create(&activation),
