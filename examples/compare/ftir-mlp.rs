@@ -1,7 +1,5 @@
 // Copyright (C) 2024 Hallvard Høyland Lavik
 //
-// NOTE: Gradient clipping is added for the classification task.
-//
 // Code for comparison between the various architectures.
 // The respective loss and accuracies is stored to the file `~/output/compare/ftir-mlp.json`.
 //
@@ -34,7 +32,7 @@
 //   }
 // }
 
-use neurons::{activation, feedback, network, objective, optimizer, tensor};
+use neurons::{activation, feedback, network, objective, optimizer, random, tensor};
 
 use std::{
     collections::HashMap,
@@ -44,6 +42,14 @@ use std::{
 };
 
 const RUNS: usize = 5;
+
+fn standardize(sample: &[f32], mean: &[f32], std: &[f32]) -> Vec<f32> {
+    sample
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| if std[j] > 0.0 { (v - mean[j]) / std[j] } else { 0.0 })
+        .collect()
+}
 
 fn data(
     path: &str,
@@ -66,15 +72,15 @@ fn data(
 ) {
     let reader = BufReader::new(File::open(&path).unwrap());
 
-    let mut x_train: Vec<tensor::Tensor> = Vec::new();
+    let mut raw_x_train: Vec<Vec<f32>> = Vec::new();
     let mut y_train: Vec<tensor::Tensor> = Vec::new();
     let mut class_train: Vec<tensor::Tensor> = Vec::new();
 
-    let mut x_test: Vec<tensor::Tensor> = Vec::new();
+    let mut raw_x_test: Vec<Vec<f32>> = Vec::new();
     let mut y_test: Vec<tensor::Tensor> = Vec::new();
     let mut class_test: Vec<tensor::Tensor> = Vec::new();
 
-    let mut x_val: Vec<tensor::Tensor> = Vec::new();
+    let mut raw_x_val: Vec<Vec<f32>> = Vec::new();
     let mut y_val: Vec<tensor::Tensor> = Vec::new();
     let mut class_val: Vec<tensor::Tensor> = Vec::new();
 
@@ -88,7 +94,7 @@ fn data(
         }
         match record.get(573).unwrap() {
             &"Train" => {
-                x_train.push(tensor::Tensor::single(data));
+                raw_x_train.push(data);
                 y_train.push(tensor::Tensor::single(vec![record
                     .get(571)
                     .unwrap()
@@ -100,7 +106,7 @@ fn data(
                 ));
             }
             &"Test" => {
-                x_test.push(tensor::Tensor::single(data));
+                raw_x_test.push(data);
                 y_test.push(tensor::Tensor::single(vec![record
                     .get(571)
                     .unwrap()
@@ -112,7 +118,7 @@ fn data(
                 ));
             }
             &"Val" => {
-                x_val.push(tensor::Tensor::single(data));
+                raw_x_val.push(data);
                 y_val.push(tensor::Tensor::single(vec![record
                     .get(571)
                     .unwrap()
@@ -127,9 +133,50 @@ fn data(
         }
     }
 
-    // let mut generator = random::Generator::create(12345);
-    // let mut indices: Vec<usize> = (0..x.len()).collect();
-    // generator.shuffle(&mut indices);
+    // Standardize features using training-set mean and standard deviation only.
+    let n_features = raw_x_train[0].len();
+    let n_train = raw_x_train.len() as f32;
+    let mut mean = vec![0.0f32; n_features];
+    for row in &raw_x_train {
+        for j in 0..n_features {
+            mean[j] += row[j];
+        }
+    }
+    for m in &mut mean {
+        *m /= n_train;
+    }
+
+    let mut std = vec![0.0f32; n_features];
+    for row in &raw_x_train {
+        for j in 0..n_features {
+            let diff = row[j] - mean[j];
+            std[j] += diff * diff;
+        }
+    }
+    for s in &mut std {
+        *s = (*s / n_train).sqrt();
+    }
+
+    let mut generator = random::Generator::create(12345);
+    let mut indices: Vec<usize> = (0..raw_x_train.len()).collect();
+    generator.shuffle(&mut indices);
+
+    let x_train: Vec<tensor::Tensor> = indices
+        .iter()
+        .map(|&i| tensor::Tensor::single(standardize(&raw_x_train[i], &mean, &std)))
+        .collect();
+    let y_train: Vec<tensor::Tensor> = indices.iter().map(|&i| y_train[i].clone()).collect();
+    let class_train: Vec<tensor::Tensor> =
+        indices.iter().map(|&i| class_train[i].clone()).collect();
+
+    let x_test: Vec<tensor::Tensor> = raw_x_test
+        .iter()
+        .map(|row| tensor::Tensor::single(standardize(row, &mean, &std)))
+        .collect();
+    let x_val: Vec<tensor::Tensor> = raw_x_val
+        .iter()
+        .map(|row| tensor::Tensor::single(standardize(row, &mean, &std)))
+        .collect();
 
     (
         (x_train, y_train, class_train),
@@ -231,10 +278,7 @@ fn main() {
                                 network.set_objective(objective::Objective::RMSE, None);
                             } else {
                                 network.dense(28, activation::Activation::Softmax, false, None);
-                                network.set_objective(
-                                    objective::Objective::CrossEntropy,
-                                    Some((-5.0, 5.0)),
-                                );
+                                network.set_objective(objective::Objective::CrossEntropy, None);
                             }
 
                             // Add the skip connection if applicable.

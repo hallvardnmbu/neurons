@@ -45,7 +45,21 @@ use std::{
 
 const RUNS: usize = 5;
 
-fn data(path: &str) -> (Vec<tensor::Tensor>, Vec<tensor::Tensor>) {
+fn standardize(sample: &[f32], mean: &[f32], std: &[f32]) -> Vec<f32> {
+    sample
+        .iter()
+        .enumerate()
+        .map(|(j, &v)| if std[j] > 0.0 { (v - mean[j]) / std[j] } else { 0.0 })
+        .collect()
+}
+
+fn data(
+    path: &str,
+) -> (
+    (Vec<tensor::Tensor>, Vec<tensor::Tensor>),
+    (Vec<tensor::Tensor>, Vec<tensor::Tensor>),
+    (Vec<tensor::Tensor>, Vec<tensor::Tensor>),
+) {
     let reader = BufReader::new(File::open(&path).unwrap());
 
     let mut x: Vec<Vec<f32>> = Vec::new();
@@ -72,33 +86,65 @@ fn data(path: &str) -> (Vec<tensor::Tensor>, Vec<tensor::Tensor>) {
     let mut indices: Vec<usize> = (0..x.len()).collect();
     generator.shuffle(&mut indices);
 
-    let x: Vec<tensor::Tensor> = indices
-        .iter()
-        .map(|&i| tensor::Tensor::single(x[i].clone()))
-        .collect();
-    let y: Vec<tensor::Tensor> = indices
-        .iter()
-        .map(|&i| tensor::Tensor::one_hot(y[i], 3))
-        .collect();
+    let train_end = (indices.len() as f32 * 0.6) as usize;
+    let val_end = (indices.len() as f32 * 0.8) as usize;
+    let (train_idx, rest) = indices.split_at(train_end);
+    let (val_idx, test_idx) = rest.split_at(val_end - train_end);
 
-    (x, y)
+    // Standardize features using training-set mean and standard deviation only.
+    let n_features = x[0].len();
+    let n_train = train_idx.len() as f32;
+    let mut mean = vec![0.0f32; n_features];
+    for &i in train_idx {
+        for j in 0..n_features {
+            mean[j] += x[i][j];
+        }
+    }
+    for m in &mut mean {
+        *m /= n_train;
+    }
+
+    let mut std = vec![0.0f32; n_features];
+    for &i in train_idx {
+        for j in 0..n_features {
+            let diff = x[i][j] - mean[j];
+            std[j] += diff * diff;
+        }
+    }
+    for s in &mut std {
+        *s = (*s / n_train).sqrt();
+    }
+
+    let build_split = |split_idx: &[usize]| {
+        let xs: Vec<tensor::Tensor> = split_idx
+            .iter()
+            .map(|&i| tensor::Tensor::single(standardize(&x[i], &mean, &std)))
+            .collect();
+        let ys: Vec<tensor::Tensor> = split_idx
+            .iter()
+            .map(|&i| tensor::Tensor::one_hot(y[i], 3))
+            .collect();
+        (xs, ys)
+    };
+
+    (build_split(train_idx), build_split(val_idx), build_split(test_idx))
 }
 
 fn main() {
     // Load the iris dataset
-    let (x, y) = data("./examples/datasets/iris.csv");
+    let ((x_train, y_train), (x_val, y_val), (x_test, y_test)) =
+        data("./examples/datasets/iris.csv");
 
-    let split = (x.len() as f32 * 0.8) as usize;
-    let x = x.split_at(split);
-    let y = y.split_at(split);
+    let x_train: Vec<&tensor::Tensor> = x_train.iter().collect();
+    let y_train: Vec<&tensor::Tensor> = y_train.iter().collect();
+    let x_val: Vec<&tensor::Tensor> = x_val.iter().collect();
+    let y_val: Vec<&tensor::Tensor> = y_val.iter().collect();
+    let x_test: Vec<&tensor::Tensor> = x_test.iter().collect();
+    let y_test: Vec<&tensor::Tensor> = y_test.iter().collect();
 
-    let x_train: Vec<&tensor::Tensor> = x.0.iter().collect();
-    let y_train: Vec<&tensor::Tensor> = y.0.iter().collect();
-    let x_test: Vec<&tensor::Tensor> = x.1.iter().collect();
-    let y_test: Vec<&tensor::Tensor> = y.1.iter().collect();
-
-    println!("Train data {}x{}", x_train.len(), x_train[0].shape,);
-    println!("Test data {}x{}", x_test.len(), x_test[0].shape,);
+    println!("Train data {}x{}", x_train.len(), x_train[0].shape);
+    println!("Validation data {}x{}", x_val.len(), x_val[0].shape);
+    println!("Test data {}x{}", x_test.len(), x_test[0].shape);
 
     // Create the results file.
     let mut file = File::create("./output/compare/iris.json").unwrap();
@@ -188,7 +234,7 @@ fn main() {
                         (train_loss, val_loss, val_acc) = network.learn(
                             &x_train,
                             &y_train,
-                            Some((&x_test, &y_test, 10)),
+                            Some((&x_val, &y_val, 10)),
                             1,
                             100,
                             None,
